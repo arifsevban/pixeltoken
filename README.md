@@ -12,6 +12,14 @@ Cut vision LLM token costs by up to **75%** before images reach the API.
 
 ### Why this matters: the 1-pixel tile cliff
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/tile-cliff-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/tile-cliff-light.svg">
+    <img alt="1-pixel ViT tile cliff diagram comparing 769x769 (4 tiles, 1032 tokens) vs 768x768 (1 tile, 258 tokens)" src="./docs/tile-cliff-dark.svg" width="100%">
+  </picture>
+</p>
+
 Tile-based vision tokenizers charge for whole tiles, even when an image overflows a boundary by a single pixel:
 
 | Input Dimensions | Model | Grid | Tokens | Tile-Aligned Target | Optimized Tokens | Saved |
