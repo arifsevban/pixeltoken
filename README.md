@@ -1,5 +1,9 @@
 # pixeltoken
 
+[![CI](https://github.com/arifsevban/pixeltoken/actions/workflows/ci.yml/badge.svg)](https://github.com/arifsevban/pixeltoken/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/arifsevban/pixeltoken)](https://github.com/arifsevban/pixeltoken/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Cut vision LLM token costs by up to **75%** before images reach the API.
 
 `pixeltoken` is a single-binary Rust CLI, library, and MCP server that calculates exact vision token costs across **Claude**, **OpenAI**, **Gemini**, and **Qwen-VL**, trims dead UI margins, and snaps dimensions to each model's ViT tile boundaries.
@@ -101,6 +105,16 @@ Add to your MCP client configuration:
 | `openai-mini` | `32×32` patches, capped at `1536` patches |
 | `gemini` | `258` tokens if `w ≤ 384 && h ≤ 384`, otherwise `ceil(w/768) × ceil(h/768) × 258` |
 | `qwen` | Dynamic `28×28` pixel patches (`ceil(w/28) × ceil(h/28)`) |
+
+---
+
+### Built With
+
+- **Rust** (`edition 2021`, single stripped binary, zero runtime dependencies)
+- **image** (`png`, `jpeg`, `webp` decoding/encoding and Lanczos3 resampling)
+- **clap** (CLI argument parsing and subcommands)
+- **serde / serde_json** (JSON output and stdio JSON-RPC 2.0 MCP server)
+- **thiserror** (typed library errors)
 
 ---
 
