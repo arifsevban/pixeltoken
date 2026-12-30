@@ -157,6 +157,20 @@ Reproducible output on a 4-image test set (`3840×2160`, `1920×1080`, `2560×10
 
 Est. savings per 1k images: **-$7.40** uncached · **-$0.37** cache-read · **-$1.78** blended (`cache_ratio=0.80`)
 
+#### Measured Proxy Overhead (`--release`, 5.1 MB stripped binary)
+
+Measured end-to-end over HTTP/1.1 loopback (`127.0.0.1`) against a local mock upstream on `Linux 6.18.65 x86_64` (`Intel Xeon @ 2.00 GHz`, `--budget 1600`, median / p95):
+
+| Scenario | Tokens (`in → out`) | p50 | p95 | Coordinate Remap |
+|---|---|---:|---:|---|
+| Text-only JSON (fast-path bypass) | `-` | 44.0 ms | 45.7 ms | skipped |
+| `1920×1080` PNG · Opus 5.6 (JSON) | `2691 → 1590` | 201.2 ms | 218.3 ms | `1` (verified) |
+| `3840×2160` PNG · Opus 5.6 (JSON) | `4784 → 1590` | 510.4 ms | 596.1 ms | `1` (verified) |
+| `3840×2160` PNG · Opus 5.6 (SSE) | `4784 → 1590` | 518.2 ms | 585.5 ms | `active` (verified) |
+| `2048×2048` PNG · GPT-6.3 Astra (JSON) | `3000 → 1556` | 347.2 ms | 373.2 ms | `1` (verified) |
+
+> **Note:** On this test harness, the mock loopback server itself adds a ~44 ms baseline (visible in the text-only bypass row). Software Lanczos3 resize + PNG re-encode adds the remaining time — modest relative to multi-second vision API latency, and negligible compared to 4K upload size when using JPEG/WebP output. Token counts above are computed from provider tokenizer formulas; live `usage.input_tokens` verification requires your own API key.
+
 ---
 
 ### How `pixeltoken` Compares
