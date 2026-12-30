@@ -15,7 +15,10 @@ use futures_util::stream;
 use http_body_util::BodyExt;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use pixeltoken::model::{estimate_tokens, VisionModel};
-use pixeltoken::proxy::{build_router, rewrite_api_payload, Provider, ProxyConfig};
+use pixeltoken::optimize::CoordinateMap;
+use pixeltoken::proxy::{
+    build_router, remap_response_coordinates, rewrite_api_payload, Provider, ProxyConfig,
+};
 use serde_json::{json, Value};
 
 fn make_noisy_png_bytes(w: u32, h: u32) -> Vec<u8> {
@@ -448,4 +451,165 @@ async fn proxy_health_endpoint_returns_ok_json() {
     let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["budget"], 1600);
+}
+
+#[test]
+fn remap_response_coordinates_handles_anthropic_and_openai_computer_calls() {
+    let cmap = CoordinateMap {
+        crop_x: 100,
+        crop_y: 50,
+        cropped_width: 1600,
+        cropped_height: 800,
+        scale_x: 0.5,
+        scale_y: 0.5,
+    };
+
+    // Anthropic Messages API: remap `computer` tool_use, ignore unrelated tools.
+    let anthropic_resp = serde_json::to_vec(&json!({
+        "id": "msg_01",
+        "content": [
+            {
+                "type": "tool_use",
+                "name": "computer",
+                "input": {
+                    "action": "left_click_drag",
+                    "start_coordinate": [100, 100],
+                    "coordinate": [400, 200]
+                }
+            },
+            {
+                "type": "tool_use",
+                "name": "custom_tool",
+                "input": { "coordinate": [10, 20] }
+            }
+        ]
+    }))
+    .unwrap();
+    let (out, count) = remap_response_coordinates(&anthropic_resp, cmap);
+    assert_eq!(count, 2);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        v["content"][0]["input"]["start_coordinate"],
+        json!([300, 250])
+    );
+    assert_eq!(v["content"][0]["input"]["coordinate"], json!([900, 450]));
+    assert_eq!(v["content"][1]["input"]["coordinate"], json!([10, 20]));
+
+    // OpenAI Responses API: remap `computer_call` action x/y and drag path points.
+    let openai_resp = serde_json::to_vec(&json!({
+        "id": "resp_01",
+        "output": [{
+            "type": "computer_call",
+            "action": {
+                "type": "drag",
+                "x": 400,
+                "y": 200,
+                "path": [{ "x": 100, "y": 50 }, { "x": 400, "y": 200 }]
+            }
+        }]
+    }))
+    .unwrap();
+    let (out_oai, count_oai) = remap_response_coordinates(&openai_resp, cmap);
+    assert_eq!(count_oai, 3);
+    let vo: Value = serde_json::from_slice(&out_oai).unwrap();
+    assert_eq!(vo["output"][0]["action"]["x"], 900);
+    assert_eq!(vo["output"][0]["action"]["y"], 450);
+    assert_eq!(vo["output"][0]["action"]["path"][0]["x"], 300);
+    assert_eq!(vo["output"][0]["action"]["path"][0]["y"], 150);
+}
+
+#[tokio::test]
+async fn proxy_exposes_coord_map_header_and_remaps_non_streaming_anthropic_click() {
+    let app_upstream = Router::new().fallback(any(|| async {
+        // Model sees the resized image (~1484x835) and clicks near its exact center (742, 417).
+        let body = json!({
+            "id": "msg_click",
+            "content": [{
+                "type": "tool_use",
+                "name": "computer",
+                "input": {
+                    "action": "left_click",
+                    "coordinate": [742, 417]
+                }
+            }]
+        })
+        .to_string();
+        let mut resp = Response::new(Body::from(body));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        resp
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_upstream).await.unwrap();
+    });
+
+    let proxy_addr = spawn_proxy(ProxyConfig {
+        budget: Some(1600),
+        crop_borders: false,
+        anthropic_upstream: format!("http://{upstream_addr}"),
+        openai_upstream: format!("http://{upstream_addr}"),
+        quiet: true,
+        ..Default::default()
+    })
+    .await;
+
+    let raw_png = make_noisy_png_bytes(3840, 2160);
+    let b64 = BASE64_STD.encode(&raw_png);
+    let payload = json!({
+        "model": "claude-opus-5-6",
+        "max_tokens": 256,
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": b64
+                }
+            }]
+        }]
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/messages"))
+        .header("x-api-key", "sk-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-pixeltoken-coords-remapped")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let coord_header = resp
+        .headers()
+        .get("x-pixeltoken-coord-map")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-pixeltoken-coord-map header must be present");
+    let cmap: CoordinateMap = serde_json::from_str(coord_header).unwrap();
+    assert!(cmap.scale_x < 0.5 && cmap.scale_y < 0.5);
+
+    let json_body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    let coord = json_body["content"][0]["input"]["coordinate"]
+        .as_array()
+        .unwrap();
+    let x = coord[0].as_u64().unwrap();
+    let y = coord[1].as_u64().unwrap();
+    // Should map back near center of 3840x2160 (~1920, ~1080), NOT stay at (742, 417).
+    assert!(
+        (1900..=1940).contains(&x) && (1060..=1100).contains(&y),
+        "expected click near (1920, 1080), got ({x}, {y})"
+    );
 }

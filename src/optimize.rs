@@ -73,6 +73,14 @@ impl CoordinateMap {
         let y = (orig_y - self.crop_y as f64) * self.scale_y;
         (x, y)
     }
+
+    /// Returns `true` when no cropping or scaling occurred (`to_original` is a no-op).
+    pub fn is_identity(&self) -> bool {
+        self.crop_x == 0
+            && self.crop_y == 0
+            && (self.scale_x - 1.0).abs() < 1e-9
+            && (self.scale_y - 1.0).abs() < 1e-9
+    }
 }
 
 /// Options controlling image optimization.

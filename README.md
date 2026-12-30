@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/arifsevban/pixeltoken)](https://github.com/arifsevban/pixeltoken/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Transparent local HTTP API proxy, CLI, and stdio MCP server that caps vision LLM token bills on **Claude Opus 5.6** and **GPT-6.3 Astra**, guards against API cost cliffs, and preserves exact 1:1 click coordinates for computer-use agents.
+Transparent local HTTP API proxy, CLI, and stdio MCP server that caps vision LLM token bills on **Claude Opus 5.6** and **GPT-6.3 Astra**, guards against API cost cliffs, and remaps computer-use click coordinates back to original screen pixels.
 
 Single Rust binary. Zero external runtime dependencies.
 
@@ -81,6 +81,10 @@ What `pixeltoken proxy` handles automatically:
 - **Zero-buffer SSE streaming**: upstream `text/event-stream` responses stream directly chunk-by-chunk with original auth and rate-limit headers preserved.
 - **Fail-open safety**: text-only requests bypass JSON parsing completely; malformed payloads or unsupported formats (e.g. GIF) pass through byte-for-byte untouched.
 - **API wall guards & telemetry**: logs per-request token & USD savings to stderr, sets `x-pixeltoken-tokens-saved` response headers, and warns on Anthropic `>20` images, `>10 MB` base64 images, and GPT-6.3 Astra `>272K` context cliffs (`x-pixeltoken-warning`).
+- **Coordinate mapping (non-streaming + header)**:
+  - **Non-streaming JSON responses:** automatically remaps Anthropic `tool_use` (`name: "computer"` `input.coordinate` / `input.start_coordinate`) and OpenAI Responses API `computer_call` (`action.x`, `action.y`, `action.path`) back to original screen pixels using the latest image's transform, and sets `x-pixeltoken-coords-remapped`.
+  - **Streaming SSE responses (`text/event-stream`):** remain zero-buffer and are **not** rewritten inline; `x-pixeltoken-coord-map` (JSON transform for the latest image, plus `x-pixeltoken-coord-maps` array when multiple images are sent) is attached to every response so clients can apply `orig = crop + (coord / scale)` themselves.
+  - **Multi-image note:** automatic remapping uses the last image in the request; if your agent clicks on an earlier screenshot in the same request, read `x-pixeltoken-coord-maps`.
 
 Proxy options:
 ```bash

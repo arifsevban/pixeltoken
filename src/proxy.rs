@@ -345,6 +345,57 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         insert_telemetry_headers(&mut resp_headers, &outcome);
     }
 
+    let last_non_identity_map = outcome
+        .coordinate_maps
+        .last()
+        .copied()
+        .filter(|m| !m.is_identity());
+
+    let content_type_is_json = resp_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    let has_resp_encoding = resp_headers.contains_key("content-encoding");
+
+    // Non-streaming JSON responses: automatically remap Anthropic `computer` tool_use and
+    // OpenAI `computer_call` action coordinates back to original screen pixels.
+    // SSE streams remain zero-buffer and expose `x-pixeltoken-coord-map` for client-side mapping.
+    if outcome.images_optimized > 0 && content_type_is_json && !has_resp_encoding {
+        if let Some(cmap) = last_non_identity_map {
+            match upstream_resp.bytes().await {
+                Ok(resp_bytes) => {
+                    let (final_bytes, remapped) = remap_response_coordinates(&resp_bytes, cmap);
+                    if remapped > 0 {
+                        resp_headers.remove("content-length");
+                        if let Ok(val) = HeaderValue::from_str(&remapped.to_string()) {
+                            resp_headers.insert(
+                                HeaderName::from_static("x-pixeltoken-coords-remapped"),
+                                val,
+                            );
+                        }
+                        if !state.cfg.quiet {
+                            eprintln!(
+                                "[pixeltoken] remapped {remapped} computer-use coordinate(s) -> original screen space"
+                            );
+                        }
+                    }
+                    let mut response = Response::new(Body::from(final_bytes));
+                    *response.status_mut() = status;
+                    *response.headers_mut() = resp_headers;
+                    return response;
+                }
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("pixeltoken proxy failed to read upstream response: {err}"),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
     let stream = upstream_resp.bytes_stream();
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
@@ -377,6 +428,22 @@ fn insert_telemetry_headers(headers: &mut HeaderMap, outcome: &RewriteOutcome) {
             HeaderValue::from_str(&v),
         ) {
             headers.insert(name, val);
+        }
+    }
+    if let Some(last_map) = outcome.coordinate_maps.last() {
+        if let Ok(json_str) = serde_json::to_string(last_map) {
+            if let Ok(val) = HeaderValue::from_str(&json_str) {
+                headers.insert(HeaderName::from_static("x-pixeltoken-coord-map"), val);
+            }
+        }
+    }
+    if outcome.coordinate_maps.len() > 1 && outcome.coordinate_maps.len() <= 16 {
+        if let Ok(json_str) = serde_json::to_string(&outcome.coordinate_maps) {
+            if json_str.len() <= 4096 {
+                if let Ok(val) = HeaderValue::from_str(&json_str) {
+                    headers.insert(HeaderName::from_static("x-pixeltoken-coord-maps"), val);
+                }
+            }
         }
     }
     if !outcome.warnings.is_empty() {
@@ -759,4 +826,98 @@ fn join_upstream_url(base: &str, path_and_query: &str) -> String {
     } else {
         format!("{base}{path_and_query}")
     }
+}
+
+/// Remaps computer-use click/drag coordinates in a non-streaming Anthropic or OpenAI JSON response
+/// from optimized image space back to original screen pixels.
+///
+/// Handles:
+/// - Anthropic Messages API: `content[].type == "tool_use"` with `name == "computer"`
+///   (`input.coordinate: [x, y]` and `input.start_coordinate: [x, y]`).
+/// - OpenAI Responses API: `output[].type == "computer_call"`
+///   (`action.x`, `action.y`, and `action.path: [{ x, y }, ...]`).
+///
+/// Returns `(response_bytes, remapped_point_count)`. Fails open on invalid JSON or non-matching
+/// responses.
+pub fn remap_response_coordinates(body: &[u8], cmap: CoordinateMap) -> (Vec<u8>, usize) {
+    if cmap.is_identity() {
+        return (body.to_vec(), 0);
+    }
+
+    if !contains_subslice(body, b"coordinate") && !contains_subslice(body, b"computer_call") {
+        return (body.to_vec(), 0);
+    }
+
+    let mut root: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return (body.to_vec(), 0),
+    };
+
+    let mut remapped = 0usize;
+
+    // Anthropic Messages API: content[].{type:"tool_use", name:"computer", input:{...}}
+    if let Some(content) = root.get_mut("content").and_then(Value::as_array_mut) {
+        for block in content {
+            let is_computer_tool = block.get("type").and_then(Value::as_str) == Some("tool_use")
+                && block.get("name").and_then(Value::as_str) == Some("computer");
+            if !is_computer_tool {
+                continue;
+            }
+            if let Some(input) = block.get_mut("input").and_then(Value::as_object_mut) {
+                for key in ["coordinate", "start_coordinate"] {
+                    if let Some(arr) = input.get_mut(key).and_then(Value::as_array_mut) {
+                        if arr.len() == 2 {
+                            if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                                let (ox, oy) = cmap.to_original(x, y);
+                                arr[0] = json!(ox.round().max(0.0) as u64);
+                                arr[1] = json!(oy.round().max(0.0) as u64);
+                                remapped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // OpenAI Responses API: output[].{type:"computer_call", action:{x, y, path:[{x, y}]}}
+    if let Some(output) = root.get_mut("output").and_then(Value::as_array_mut) {
+        for item in output {
+            if item.get("type").and_then(Value::as_str) != Some("computer_call") {
+                continue;
+            }
+            if let Some(action) = item.get_mut("action").and_then(Value::as_object_mut) {
+                remapped += remap_xy_object(action, cmap);
+                if let Some(path) = action.get_mut("path").and_then(Value::as_array_mut) {
+                    for pt in path {
+                        if let Some(pt_obj) = pt.as_object_mut() {
+                            remapped += remap_xy_object(pt_obj, cmap);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if remapped == 0 {
+        (body.to_vec(), 0)
+    } else {
+        match serde_json::to_vec(&root) {
+            Ok(bytes) => (bytes, remapped),
+            Err(_) => (body.to_vec(), 0),
+        }
+    }
+}
+
+fn remap_xy_object(obj: &mut serde_json::Map<String, Value>, cmap: CoordinateMap) -> usize {
+    let (Some(x), Some(y)) = (
+        obj.get("x").and_then(Value::as_f64),
+        obj.get("y").and_then(Value::as_f64),
+    ) else {
+        return 0;
+    };
+    let (ox, oy) = cmap.to_original(x, y);
+    obj.insert("x".to_string(), json!(ox.round().max(0.0) as u64));
+    obj.insert("y".to_string(), json!(oy.round().max(0.0) as u64));
+    1
 }
