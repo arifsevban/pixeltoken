@@ -155,7 +155,7 @@ Reproducible output on a 4-image test set (`3840×2160`, `1920×1080`, `2560×10
 | `ultrawide.png` | 2560x1080 | 1708x720 | 3588 | 1586 | -55.8% |
 | **Total (4 files)** | | | **13754** | **6356** | **-53.8%** |
 
-Est. savings per 1k images: **-$7.40** uncached · **-$0.74** cache-read · **-$2.07** blended (`cache_ratio=0.80`)
+Est. savings per 1k images: **-$7.40** uncached · **-$0.37** cache-read · **-$1.78** blended (`cache_ratio=0.80`)
 
 ---
 
@@ -168,7 +168,7 @@ Est. savings per 1k images: **-$7.40** uncached · **-$0.74** cache-read · **-$
 | **`pixeltoken`** | this repo | Vision API tokens (`claude`, `gpt-6.3-astra`, tile models) + API wall guards | **Remaps clicks inline** (JSON + streaming SSE) and exposes `x-pixeltoken-coord-map` |
 
 > **Honest trade-offs (read before enabling):**
-> - **Prompt caching:** If 80–90% of your repeated screenshot tokens hit prompt cache (`0.1×` on Anthropic, `0.5×` on OpenAI), real dollar savings are much smaller than uncached headline rates — always check `--cache-ratio` output.
+> - **Prompt caching:** If 80–90% of your repeated screenshot tokens hit prompt cache (`$0.20/1M` on Opus 5.6, `$0.15/1M` on Gemini 4 Neon, `0.5×` on OpenAI), real dollar savings are much smaller than uncached headline rates — always check `--cache-ratio` output.
 > - **Streaming remap scope:** `pixeltoken` buffers only `tool_use` (`name: "computer"`) `input_json_delta` chunks until `content_block_stop` and handles OpenAI `computer_call` / `function_call_arguments.done` events. Non-standard custom tool schemas should read `x-pixeltoken-coord-map` directly.
 > - **Dense IDE / OCR text:** Aggressive caps (`--budget 800`–`1200`) soften tiny 8pt code or table text. Use `--budget 2400`–`3200` for OCR-heavy tasks or `--budget 0` for border trimming + cliff warnings only.
 
@@ -195,12 +195,12 @@ Est. savings per 1k images: **-$7.40** uncached · **-$0.74** cache-read · **-$
 
 | Model Flag | Reference Input Rate | Provider Rule |
 |---|---:|---|
-| `claude` | `$4.00/1M` (`$0.40` cache) | **Claude Opus 5.6 / Sonnet 5.6 / 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens |
+| `claude` | `$4.00/1M` (`$0.20` cache) | **Claude Opus 5.6 / Sonnet 5.6 / 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens |
 | `claude-legacy` | `$3.00/1M` (`$0.30` cache) | **Claude standard / earlier Haiku tier:** `28×28` patches, max long edge `1568px`, max `1,568` tokens |
 | `gpt-6.3-astra` | `$8.00/1M` *(2× >272K)* | **OpenAI GPT-6.3 Astra (`detail: high`):** `32×32` patches × `1.2`, capped at `2,500` patches / `3,000` tokens |
 | `openai` | `$2.50/1M` (`$1.25` cache) | **GPT-4o / GPT-4.1 / GPT-5.1 (`detail: high`):** fit `2048×2048`, shortest side ≤ `768px`, `512×512` tiles, `85 + 170 × tiles` |
 | `openai-patch` | varies | **32×32 patch models (`gpt-5`, `gpt-5-mini`, `gpt-4.1-mini`, `o4-mini`):** capped at `1,536` base patches *(model multipliers apply)* |
-| `gemini` | `$3.00/1M` (`$0.75` cache) | **Gemini 4 Neon / Gemini 3+:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120`, `ULTRA_HIGH=2,240`) |
+| `gemini` | `$3.00/1M` (`$0.15` cache) | **Gemini 4 Neon / Gemini 3+:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120`, `ULTRA_HIGH=2,240`) |
 | `gemini-2.5` | `$1.25/1M` (`$0.31` cache) | **Gemini 2.5 legacy:** `258` tokens if `w ≤ 384 && h ≤ 384`, else `ceil(w/768) × ceil(h/768) × 258` |
 | `qwen` | self-hosted | **Qwen2.5-VL / Qwen3-VL:** dynamic `28×28` patches (`ceil(w/28) × ceil(h/28)`) |
 

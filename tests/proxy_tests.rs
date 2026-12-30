@@ -520,7 +520,9 @@ fn remap_response_coordinates_handles_anthropic_and_openai_computer_calls() {
 
 #[tokio::test]
 async fn proxy_exposes_coord_map_header_and_remaps_non_streaming_anthropic_click() {
-    let app_upstream = Router::new().fallback(any(|| async {
+    let app_upstream = Router::new().fallback(any(|req: Request| async move {
+        // Fully drain the request body so Windows Winsock does not emit TCP RST on close.
+        let _ = req.into_body().collect().await;
         // Model sees the resized image (~1484x835) and clicks near its exact center (742, 417).
         let body = json!({
             "id": "msg_click",

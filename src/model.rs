@@ -147,16 +147,16 @@ impl VisionModel {
     }
 
     /// Reference cache-read input token price in USD per 1M tokens (checked December 2026).
-    /// Anthropic bills cache reads at ~0.1x standard input; OpenAI ~0.5x; Gemini ~0.25x.
+    /// Opus 5.6 cache-read: $0.20/1M; Gemini 4 Neon cache-read: $0.15/1M; OpenAI ~0.5x standard.
     pub const fn cache_read_usd_per_million(self) -> Option<f64> {
         match self {
-            VisionModel::Claude => Some(0.40),       // 0.1x of $4.00
-            VisionModel::ClaudeLegacy => Some(0.30), // 0.1x of $3.00
+            VisionModel::Claude => Some(0.20),       // Claude Opus 5.6
+            VisionModel::ClaudeLegacy => Some(0.30), // 0.1x of $3.00 reference
             VisionModel::Gpt63Astra => Some(4.00),   // 0.5x of $8.00
             VisionModel::Openai => Some(1.25),       // 0.5x of $2.50
             VisionModel::OpenaiPatch => None,
-            VisionModel::Gemini => Some(0.75), // 0.25x of $3.00
-            VisionModel::Gemini25 => Some(0.3125), // 0.25x of $1.25
+            VisionModel::Gemini => Some(0.15),     // Gemini 4 Neon
+            VisionModel::Gemini25 => Some(0.3125), // 0.25x of $1.25 reference
             VisionModel::Qwen => None,
         }
     }
@@ -785,7 +785,10 @@ mod tests {
             .blended_cost_usd(1_000_000, 0.8)
             .unwrap();
         assert!((uncached - 4.0).abs() < 1e-6);
-        assert!((cached - 0.4).abs() < 1e-6);
-        assert!((blended - (0.2 * 4.0 + 0.8 * 0.4)).abs() < 1e-6);
+        assert!((cached - 0.2).abs() < 1e-6);
+        assert!((blended - (0.2 * 4.0 + 0.8 * 0.2)).abs() < 1e-6);
+
+        let neon_cached = VisionModel::Gemini.cache_read_cost_usd(1_000_000).unwrap();
+        assert!((neon_cached - 0.15).abs() < 1e-6);
     }
 }
