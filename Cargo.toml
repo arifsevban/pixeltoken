@@ -1,0 +1,26 @@
+[package]
+name = "pixeltoken"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Cut vision LLM token costs by up to 75% with ViT tile-aligned resizing, smart UI border cropping, and an MCP server."
+license = "MIT"
+repository = "https://github.com/arifsevban/pixeltoken"
+homepage = "https://github.com/arifsevban/pixeltoken"
+readme = "README.md"
+keywords = ["llm", "vision", "tokens", "mcp", "image"]
+categories = ["command-line-utilities", "multimedia::images", "development-tools"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
