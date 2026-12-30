@@ -82,10 +82,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3; do
-            if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-              gh release upload "${{ github.ref_name }}" dist/* --clobber && exit 0
+            if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --clobber && exit 0
             else
-              gh release create "${{ github.ref_name }}" dist/* --generate-notes --verify-tag && exit 0
+              gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --generate-notes --verify-tag && exit 0
             fi
             echo "Release attempt $attempt failed, retrying in 15s..."
             sleep 15
