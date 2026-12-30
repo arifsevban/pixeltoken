@@ -1,6 +1,6 @@
 [package]
 name = "pixeltoken"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Cut vision LLM token costs by up to 75% with ViT tile-aligned resizing, smart UI border cropping, and an MCP server."

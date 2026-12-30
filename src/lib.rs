@@ -31,7 +31,7 @@ pub enum PixelTokenError {
     InvalidDimensions(u32, u32),
 
     #[error(
-        "unknown model '{0}'; expected one of: claude, claude-legacy, openai, openai-patch, gemini, gemini-2.5, qwen"
+        "unknown model '{0}'; expected one of: claude, claude-legacy, gpt-6.3-astra, openai, openai-patch, gemini, gemini-2.5, qwen"
     )]
     UnknownModel(String),
 

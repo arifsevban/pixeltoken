@@ -1,19 +1,22 @@
 //! Provider-accurate vision token estimation and ViT tile-waste analysis.
 //!
 //! Supported tokenizers (checked December 2026):
-//! - **Anthropic Claude 4.7+** (`claude`): 28x28 pixel patches (`ceil(w/28) * ceil(h/28)`),
-//!   max long edge 2576px and max 4,784 visual tokens (e.g. `1920x1080` -> `69x39 = 2,691` tokens).
+//! - **Anthropic Claude Opus 5.6 / 4.7+** (`claude`): 28x28 pixel patches
+//!   (`ceil(w/28) * ceil(h/28)`), max long edge 2576px and max 4,784 visual tokens
+//!   (e.g. `1920x1080` -> `69x39 = 2,691` tokens).
 //! - **Anthropic Claude Standard** (`claude-legacy` — earlier models / Haiku): 28x28 pixel patches,
-//!   max long edge 1568px and max 1,568 visual tokens (e.g. `1920x1080` -> `1456x819` -> `1,560`).
+//!   max long edge 1568px and max 1,568 visual tokens (e.g. `1920x1080` -> `1454x816` -> `1,560`).
+//! - **OpenAI GPT-6.3 Astra** (`gpt-6.3-astra`): 32x32 pixel patches multiplied by `1.2`
+//!   (`high` detail capped at 2,500 patches / ~3,000 tokens; e.g. `1024x1024` -> `1,229` tokens,
+//!   `2048x2048` -> `1600x1600` -> `3,000` tokens).
 //! - **OpenAI Tile-Based** (`openai` — GPT-4o / GPT-4.1 / GPT-5.1, `detail: high`): fits within
 //!   2048x2048, scales shortest side to at most 768px, tiles into 512x512 patches, and charges
 //!   `85 + 170 * tiles`.
-//! - **OpenAI Patch-Based** (`openai-patch` — GPT-4.1-mini / o4-mini / newer patch models):
-//!   counts 32x32 patches capped at 1,536 base image tokens (model multipliers such as `1.62x` for
-//!   `gpt-4.1-mini` and `2.46x` for `gpt-4.1-nano` apply on top at billing time).
-//! - **Google Gemini 3+** (`gemini`): token cost is controlled by the API's `media_resolution`
-//!   setting rather than image dimensions (`LOW = 280`, `MEDIUM = 560`, `HIGH = 1,120` default,
-//!   `ULTRA_HIGH = 2,240`). Resizing the image does not change the token bill.
+//! - **OpenAI Patch-Based** (`openai-patch` — GPT-4.1-mini / o4-mini): counts 32x32 patches
+//!   capped at 1,536 base image tokens (model multipliers apply at billing time).
+//! - **Google Gemini 4 Neon / Gemini 3+** (`gemini`): token cost is controlled by the API's
+//!   `media_resolution` setting rather than image dimensions (`LOW = 280`, `MEDIUM = 560`,
+//!   `HIGH = 1,120` default, `ULTRA_HIGH = 2,240`). Resizing the image does not change the bill.
 //! - **Google Gemini 2.5** (`gemini-2.5`): images `<= 384x384` cost 258 tokens; larger images are
 //!   tiled into 768x768 tiles at 258 tokens each.
 //! - **Qwen-VL** (`qwen` — Qwen2.5-VL / Qwen3-VL): dynamic 28x28 pixel patches.
@@ -33,16 +36,22 @@ pub const MIN_SNAP_SCALE: f64 = 0.60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum VisionModel {
-    /// Anthropic Claude 4.7+ high-res tier (28x28 patches, 2576px / 4,784 tok cap).
+    /// Anthropic Claude Opus 5.6 / 4.7+ high-res tier (28x28 patches, 2576px / 4,784 tok cap).
+    #[value(alias = "opus-5.6", alias = "claude-opus-5.6")]
     Claude,
     /// Anthropic Claude standard / legacy tier (28x28 patches, 1568px / 1,568 tok cap).
     ClaudeLegacy,
+    /// OpenAI GPT-6.3 Astra (32x32 patches * 1.2, high detail capped at 2,500 patches / 3,000 tok).
+    #[value(name = "gpt-6.3-astra", alias = "astra", alias = "openai-astra")]
+    #[serde(rename = "gpt-6.3-astra")]
+    Gpt63Astra,
     /// OpenAI GPT-4o / GPT-4.1 / GPT-5.1 high-detail (512x512 tiles, 85 + 170 * tiles).
     Openai,
     /// OpenAI 32x32 patch-based models (max 1,536 base patches).
     #[value(alias = "openai-mini")]
     OpenaiPatch,
-    /// Google Gemini 3 / 4 (fixed media_resolution; default HIGH = 1,120 tokens).
+    /// Google Gemini 4 Neon / Gemini 3+ (fixed media_resolution; default HIGH = 1,120 tokens).
+    #[value(alias = "gemini-4-neon", alias = "neon")]
     Gemini,
     /// Google Gemini 2.5 (<=384px = 258 tok, else 768x768 tiles * 258).
     #[value(name = "gemini-2.5", alias = "gemini25")]
@@ -54,9 +63,10 @@ pub enum VisionModel {
 
 impl VisionModel {
     /// All supported vision models in display order.
-    pub const ALL: [VisionModel; 7] = [
+    pub const ALL: [VisionModel; 8] = [
         VisionModel::Claude,
         VisionModel::ClaudeLegacy,
+        VisionModel::Gpt63Astra,
         VisionModel::Openai,
         VisionModel::OpenaiPatch,
         VisionModel::Gemini,
@@ -69,6 +79,7 @@ impl VisionModel {
         match self {
             VisionModel::Claude => "claude",
             VisionModel::ClaudeLegacy => "claude-legacy",
+            VisionModel::Gpt63Astra => "gpt-6.3-astra",
             VisionModel::Openai => "openai",
             VisionModel::OpenaiPatch => "openai-patch",
             VisionModel::Gemini => "gemini",
@@ -80,12 +91,13 @@ impl VisionModel {
     /// Human-readable label for tables.
     pub const fn display_name(self) -> &'static str {
         match self {
-            VisionModel::Claude => "Claude 4.7+ (28px)",
-            VisionModel::ClaudeLegacy => "Claude Legacy (28px)",
+            VisionModel::Claude => "Claude Opus 5.6",
+            VisionModel::ClaudeLegacy => "Claude Legacy",
+            VisionModel::Gpt63Astra => "GPT-6.3 Astra",
             VisionModel::Openai => "OpenAI (512-tile)",
-            VisionModel::OpenaiPatch => "OpenAI (32px patch)",
-            VisionModel::Gemini => "Gemini 3+ (fixed)",
-            VisionModel::Gemini25 => "Gemini 2.5 (768-tile)",
+            VisionModel::OpenaiPatch => "OpenAI (32px)",
+            VisionModel::Gemini => "Gemini 4 Neon",
+            VisionModel::Gemini25 => "Gemini 2.5 (768)",
             VisionModel::Qwen => "Qwen-VL (28px)",
         }
     }
@@ -94,8 +106,8 @@ impl VisionModel {
     pub const fn tile_size(self) -> Option<u32> {
         match self {
             VisionModel::Claude | VisionModel::ClaudeLegacy | VisionModel::Qwen => Some(28),
+            VisionModel::Gpt63Astra | VisionModel::OpenaiPatch => Some(32),
             VisionModel::Openai => Some(512),
-            VisionModel::OpenaiPatch => Some(32),
             VisionModel::Gemini => None,
             VisionModel::Gemini25 => Some(768),
         }
@@ -105,7 +117,8 @@ impl VisionModel {
     pub const fn min_tokens(self) -> u64 {
         match self {
             VisionModel::Claude | VisionModel::ClaudeLegacy => 1,
-            VisionModel::Openai => 255, // 85 base + 170 * 1 tile
+            VisionModel::Gpt63Astra => 2, // ceil(1 * 1.2)
+            VisionModel::Openai => 255,   // 85 base + 170 * 1 tile
             VisionModel::OpenaiPatch => 1,
             VisionModel::Gemini => 1120, // default HIGH media_resolution
             VisionModel::Gemini25 => 258,
@@ -130,15 +143,21 @@ impl FromStr for VisionModel {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "claude" | "anthropic" | "claude-4.7" | "claude-5" => Ok(VisionModel::Claude),
+            "claude" | "anthropic" | "claude-4.7" | "claude-5" | "opus-5.6" | "claude-opus-5.6"
+            | "claude-opus-5-6" => Ok(VisionModel::Claude),
             "claude-legacy" | "claude-standard" | "claude-haiku" => Ok(VisionModel::ClaudeLegacy),
+            "gpt-6.3-astra" | "gpt-6-astra" | "gpt-6.3" | "astra" | "openai-astra" => {
+                Ok(VisionModel::Gpt63Astra)
+            }
             "openai" | "gpt" | "gpt4o" | "gpt-4o" | "gpt-4.1" | "gpt-5.1" => {
                 Ok(VisionModel::Openai)
             }
             "openai-patch" | "openai-mini" | "gpt-4.1-mini" | "gpt-5" | "o4-mini" => {
                 Ok(VisionModel::OpenaiPatch)
             }
-            "gemini" | "gemini-3" | "gemini-4" | "google" => Ok(VisionModel::Gemini),
+            "gemini" | "gemini-4" | "gemini-4-neon" | "neon" | "gemini-3" | "google" => {
+                Ok(VisionModel::Gemini)
+            }
             "gemini-2.5" | "gemini2.5" | "gemini25" => Ok(VisionModel::Gemini25),
             "qwen" | "qwen-vl" | "qwen2.5-vl" | "qwen3-vl" => Ok(VisionModel::Qwen),
             other => Err(PixelTokenError::UnknownModel(other.to_string())),
@@ -164,7 +183,7 @@ pub struct TokenEstimate {
     /// Suggested tile-aligned downscale target `(w, h)` when it drops at least one tile while
     /// preserving at least [`MIN_SNAP_SCALE`] of each dimension.
     pub recommended_snap: Option<SnapSuggestion>,
-    /// Optional caveat (e.g. fixed `media_resolution` billing on Gemini 3+).
+    /// Optional caveat (e.g. fixed `media_resolution` billing on Gemini 4 Neon / 3+).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -195,19 +214,30 @@ pub fn estimate_tokens(model: VisionModel, width: u32, height: u32) -> Result<To
             let (ew, eh, g, t, w) = estimate_claude_patches(width, height, 1568, 1568);
             (ew, eh, g, t, w, None)
         }
-        VisionModel::Openai => {
-            let (ew, eh, g, t, w) = estimate_openai_tile(width, height);
-            (ew, eh, g, t, w, None)
-        }
-        VisionModel::OpenaiPatch => {
-            let (ew, eh, g, t, w) = estimate_openai_patch(width, height);
+        VisionModel::Gpt63Astra => {
+            let (ew, eh, g, t, w) = estimate_openai_patch_scaled(width, height, 2500, 1.2);
             (
                 ew,
                 eh,
                 g,
                 t,
                 w,
-                Some("base patches (model multipliers apply on mini/nano)".to_string()),
+                Some("high detail (32px × 1.2, max 2500 patches)".to_string()),
+            )
+        }
+        VisionModel::Openai => {
+            let (ew, eh, g, t, w) = estimate_openai_tile(width, height);
+            (ew, eh, g, t, w, None)
+        }
+        VisionModel::OpenaiPatch => {
+            let (ew, eh, g, t, w) = estimate_openai_patch_scaled(width, height, 1536, 1.0);
+            (
+                ew,
+                eh,
+                g,
+                t,
+                w,
+                Some("base patches (mini/nano multipliers apply)".to_string()),
             )
         }
         VisionModel::Gemini => (
@@ -332,20 +362,24 @@ fn estimate_openai_tile(w: u32, h: u32) -> (u32, u32, Option<(u32, u32)>, u64, f
     (ew, eh, Some((cols, rows)), tokens, waste)
 }
 
-fn estimate_openai_patch(w: u32, h: u32) -> (u32, u32, Option<(u32, u32)>, u64, f64) {
-    const MAX_PATCHES: f64 = 1536.0;
+fn estimate_openai_patch_scaled(
+    w: u32,
+    h: u32,
+    max_patches: u64,
+    multiplier: f64,
+) -> (u32, u32, Option<(u32, u32)>, u64, f64) {
     let raw_cols = w.div_ceil(32);
     let raw_rows = h.div_ceil(32);
 
-    let (ew, eh) = if (raw_cols as u64 * raw_rows as u64) > 1536 {
+    let (ew, eh) = if (raw_cols as u64 * raw_rows as u64) > max_patches {
         let wf = w as f64;
         let hf = h as f64;
-        let shrink = (32.0 * 32.0 * MAX_PATCHES / (wf * hf)).sqrt();
+        let shrink = (32.0 * 32.0 * max_patches as f64 / (wf * hf)).sqrt();
         let mut sw = (wf * shrink).floor().max(1.0);
         let mut sh = (hf * shrink).floor().max(1.0);
-        while ((sw as u32).div_ceil(32) as u64 * (sh as u32).div_ceil(32) as u64) > 1536 {
-            sw = (sw * 0.99).floor().max(1.0);
-            sh = (sh * 0.99).floor().max(1.0);
+        while ((sw as u32).div_ceil(32) as u64 * (sh as u32).div_ceil(32) as u64) > max_patches {
+            sw = (sw * 0.995).floor().max(1.0);
+            sh = (sh * 0.995).floor().max(1.0);
         }
         (sw as u32, sh as u32)
     } else {
@@ -354,7 +388,8 @@ fn estimate_openai_patch(w: u32, h: u32) -> (u32, u32, Option<(u32, u32)>, u64, 
 
     let cols = ew.div_ceil(32);
     let rows = eh.div_ceil(32);
-    let tokens = (cols as u64 * rows as u64).max(1);
+    let patches = (cols as u64 * rows as u64).max(1);
+    let tokens = (patches as f64 * multiplier).ceil() as u64;
     let allocated = (cols as f64 * 32.0) * (rows as f64 * 32.0);
     let used = ew as f64 * eh as f64;
     let waste = ((allocated - used) / allocated * 100.0).clamp(0.0, 100.0);
@@ -586,6 +621,20 @@ mod tests {
         let snap = g25_cliff.recommended_snap.unwrap();
         assert_eq!((snap.width, snap.height), (768, 768));
         assert!((snap.savings_pct - 75.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn gpt_63_astra_patch_formula() {
+        // 1024x1024 -> 32x32 = 1024 patches * 1.2 = 1228.8 -> 1229 tokens.
+        let sq = estimate_tokens(VisionModel::Gpt63Astra, 1024, 1024).unwrap();
+        assert_eq!(sq.grid, Some((32, 32)));
+        assert_eq!(sq.tokens, 1229);
+
+        // 2048x2048 -> downscales to 1600x1600 (50x50 = 2500 patches * 1.2 = 3000 tokens).
+        let big = estimate_tokens(VisionModel::Gpt63Astra, 2048, 2048).unwrap();
+        assert_eq!((big.effective_width, big.effective_height), (1600, 1600));
+        assert_eq!(big.grid, Some((50, 50)));
+        assert_eq!(big.tokens, 3000);
     }
 
     #[test]

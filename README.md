@@ -99,11 +99,12 @@ pixeltoken bench ./screenshots --model openai --markdown
 
 | Model Flag | Provider Rule |
 |---|---|
-| `claude` | **Claude 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens (`1920×1080` → `69×39 = 2,691`) |
-| `claude-legacy` | **Claude standard / earlier Haiku tier:** `28×28` patches, max long edge `1568px`, max `1,568` tokens (`1920×1080` → `1456×819` → `1,560`) |
+| `claude` | **Claude Opus 5.6 / 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens (`1920×1080` → `69×39 = 2,691`) |
+| `claude-legacy` | **Claude standard / earlier Haiku tier:** `28×28` patches, max long edge `1568px`, max `1,568` tokens (`1920×1080` → `1454×816` → `1,560`) |
+| `gpt-6.3-astra` | **OpenAI GPT-6.3 Astra (`detail: high`):** `32×32` patches × `1.2`, capped at `2,500` patches / `3,000` tokens (`1024×1024` → `1,229`, `2048×2048` → `1600×1600` → `3,000`) |
 | `openai` | **GPT-4o / GPT-4.1 / GPT-5.1 (`detail: high`):** fit `2048×2048`, shortest side ≤ `768px`, `512×512` tiles, `85 + 170 × tiles` |
 | `openai-patch` | **32×32 patch models (`gpt-4.1-mini`, `o4-mini`, etc.):** capped at `1,536` base patches *(model multipliers apply at billing time)* |
-| `gemini` | **Gemini 3 / 4:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120` default, `ULTRA_HIGH=2,240`) |
+| `gemini` | **Gemini 4 Neon / Gemini 3+:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120` default, `ULTRA_HIGH=2,240`) |
 | `gemini-2.5` | **Gemini 2.5 legacy:** `258` tokens if `w ≤ 384 && h ≤ 384`, else `ceil(w/768) × ceil(h/768) × 258` |
 | `qwen` | **Qwen2.5-VL / Qwen3-VL:** dynamic `28×28` patches (`ceil(w/28) × ceil(h/28)`) |
 

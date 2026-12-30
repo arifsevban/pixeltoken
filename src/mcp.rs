@@ -108,7 +108,7 @@ fn tools_list() -> Value {
                         "path": { "type": "string", "description": "Path to the image file (PNG, JPEG, or WebP)." },
                         "model": {
                             "type": "string",
-                            "description": "Optional single model filter: claude, claude-legacy, openai, openai-patch, gemini, gemini-2.5, or qwen. Omit to inspect all models."
+                            "description": "Optional single model filter: claude, claude-legacy, gpt-6.3-astra, openai, openai-patch, gemini, gemini-2.5, or qwen. Omit to inspect all models."
                         }
                     },
                     "required": ["path"]
@@ -122,7 +122,7 @@ fn tools_list() -> Value {
                     "properties": {
                         "path": { "type": "string", "description": "Path to the source image." },
                         "output": { "type": "string", "description": "Optional destination path. Defaults to <stem>.pixeltoken.<ext> beside the source." },
-                        "model": { "type": "string", "description": "Target vision model: claude, openai, openai-mini, gemini, or qwen.", "default": "claude" },
+                        "model": { "type": "string", "description": "Target vision model: claude, claude-legacy, gpt-6.3-astra, openai, openai-patch, gemini, gemini-2.5, or qwen.", "default": "claude" },
                         "max_tokens": { "type": "integer", "description": "Optional hard token cap." },
                         "crop_borders": { "type": "boolean", "description": "Trim uniform outer borders before resizing.", "default": true },
                         "format": { "type": "string", "description": "Output format: auto, png, jpeg, or webp.", "default": "auto" }
