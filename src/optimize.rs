@@ -100,11 +100,8 @@ pub fn optimize_file(
     })?;
     let before_bytes = raw_bytes.len() as u64;
 
-    let src_format = image::guess_format(&raw_bytes).unwrap_or(ImageFormat::Png);
-    let img = image::load_from_memory(&raw_bytes).map_err(|source| PixelTokenError::Image {
-        path: input.display().to_string(),
-        source,
-    })?;
+    let (img, src_format) =
+        crate::io::decode_with_orientation(&raw_bytes, &input.display().to_string())?;
 
     let (before_w, before_h) = img.dimensions();
     let before_est = estimate_tokens(opts.model, before_w, before_h)?;

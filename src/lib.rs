@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod crop;
+pub mod io;
 pub mod mcp;
 pub mod model;
 pub mod optimize;
@@ -29,7 +30,9 @@ pub enum PixelTokenError {
     #[error("invalid image dimensions: {0}x{1}")]
     InvalidDimensions(u32, u32),
 
-    #[error("unknown model '{0}'; expected one of: claude, openai, openai-mini, gemini, qwen")]
+    #[error(
+        "unknown model '{0}'; expected one of: claude, claude-legacy, openai, openai-patch, gemini, gemini-2.5, qwen"
+    )]
     UnknownModel(String),
 
     #[error("unknown output format '{0}'; expected one of: auto, png, jpeg, webp")]

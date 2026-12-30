@@ -61,10 +61,7 @@ pub fn benchmark_dir(
     let mut total_after = 0_u64;
 
     for path in paths {
-        let img = image::open(&path).map_err(|source| PixelTokenError::Image {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let img = crate::io::open_with_orientation(&path)?;
         let (bw, bh) = img.dimensions();
         let before = estimate_tokens(model, bw, bh)?;
 

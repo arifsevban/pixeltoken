@@ -24,7 +24,8 @@ impl Default for CropConfig {
         Self {
             tolerance: 10,
             padding: 8,
-            uniformity_ratio: 0.995,
+            // Strict by default: never discard a row/column containing even a single non-border pixel.
+            uniformity_ratio: 1.0,
         }
     }
 }

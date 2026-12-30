@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use image::{DynamicImage, Rgba, RgbaImage};
 use pixeltoken::bench::benchmark_dir;
+use pixeltoken::crop::{trim_dead_borders, CropConfig};
 use pixeltoken::mcp::handle_json_line;
 use pixeltoken::model::VisionModel;
 use pixeltoken::optimize::{optimize_file, OptimizeOptions, OutputFormat};
@@ -30,14 +31,14 @@ fn write_noisy_png(path: &PathBuf, w: u32, h: u32) {
 }
 
 #[test]
-fn gemini_one_pixel_cliff_saves_75_percent_tokens() {
-    let dir = temp_dir("gemini-cliff");
+fn gemini_25_one_pixel_cliff_saves_75_percent_tokens() {
+    let dir = temp_dir("gemini25-cliff");
     let src = dir.join("cliff.png");
     let dst = dir.join("cliff.opt.png");
     write_noisy_png(&src, 769, 769);
 
     let opts = OptimizeOptions {
-        model: VisionModel::Gemini,
+        model: VisionModel::Gemini25,
         crop_borders: false,
         ..Default::default()
     };
@@ -50,6 +51,39 @@ fn gemini_one_pixel_cliff_saves_75_percent_tokens() {
     assert!(dst.exists());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gemini_3_reports_fixed_media_resolution_tokens() {
+    let dir = temp_dir("gemini3-fixed");
+    let src = dir.join("cliff.png");
+    let dst = dir.join("cliff.opt.png");
+    write_noisy_png(&src, 1200, 900);
+
+    let opts = OptimizeOptions {
+        model: VisionModel::Gemini,
+        crop_borders: false,
+        ..Default::default()
+    };
+    let report = optimize_file(&src, Some(&dst), &opts).unwrap();
+
+    assert_eq!(report.before_tokens, 1120);
+    assert_eq!(report.after_tokens, 1120);
+    assert_eq!((report.after_width, report.after_height), (1200, 900));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_default_crop_preserves_single_pixel_edge_indicator() {
+    // 1920px wide image with a single contrasting pixel at (960, 10) (must never be trimmed).
+    let mut img = RgbaImage::from_pixel(1920, 400, Rgba([13, 17, 23, 255]));
+    img.put_pixel(960, 10, Rgba([255, 80, 80, 255]));
+    let dyn_img = DynamicImage::ImageRgba8(img);
+    let (_, rect) = trim_dead_borders(&dyn_img, CropConfig::default());
+    let rect = rect.expect("blank bottom/sides trimmed around content");
+    assert!(rect.x <= 960 && rect.x + rect.width > 960);
+    assert!(rect.y <= 10 && rect.y + rect.height > 10);
 }
 
 #[test]
@@ -103,30 +137,26 @@ fn mcp_server_handles_initialize_list_and_tool_calls() {
     let src = dir.join("sample.png");
     write_noisy_png(&src, 769, 769);
 
-    // 1. initialize
     let init = handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         .expect("initialize returns a response");
     let init_v: Value = serde_json::from_str(&init).unwrap();
     assert_eq!(init_v["result"]["serverInfo"]["name"], "pixeltoken");
 
-    // 2. notifications/initialized (no id -> no response)
     assert!(
         handle_json_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none()
     );
 
-    // 3. tools/list
     let list = handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
     let list_v: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list_v["result"]["tools"].as_array().unwrap().len(), 2);
 
-    // 4. tools/call inspect_image_tokens
     let inspect_req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
             "name": "inspect_image_tokens",
-            "arguments": { "path": src.to_string_lossy(), "model": "gemini" }
+            "arguments": { "path": src.to_string_lossy(), "model": "gemini-2.5" }
         }
     });
     let inspect_resp = handle_json_line(&inspect_req.to_string()).unwrap();
@@ -135,7 +165,6 @@ fn mcp_server_handles_initialize_list_and_tool_calls() {
     let payload: Value = serde_json::from_str(text).unwrap();
     assert_eq!(payload["estimate"]["tokens"], 1032);
 
-    // 5. tools/call optimize_image
     let out_path = dir.join("sample.opt.png");
     let opt_req = serde_json::json!({
         "jsonrpc": "2.0",
@@ -146,7 +175,7 @@ fn mcp_server_handles_initialize_list_and_tool_calls() {
             "arguments": {
                 "path": src.to_string_lossy(),
                 "output": out_path.to_string_lossy(),
-                "model": "gemini",
+                "model": "gemini-2.5",
                 "crop_borders": false
             }
         }

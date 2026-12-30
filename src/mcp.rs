@@ -108,7 +108,7 @@ fn tools_list() -> Value {
                         "path": { "type": "string", "description": "Path to the image file (PNG, JPEG, or WebP)." },
                         "model": {
                             "type": "string",
-                            "description": "Optional single model filter: claude, openai, openai-mini, gemini, or qwen. Omit to inspect all models."
+                            "description": "Optional single model filter: claude, claude-legacy, openai, openai-patch, gemini, gemini-2.5, or qwen. Omit to inspect all models."
                         }
                     },
                     "required": ["path"]
@@ -173,7 +173,7 @@ fn tool_inspect(args: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required argument 'path'".to_string())?;
     let path = Path::new(path_str);
-    let img = image::open(path).map_err(|e| format!("Failed to open '{path_str}': {e}"))?;
+    let img = crate::io::open_with_orientation(path).map_err(|e| e.to_string())?;
     let (w, h) = img.dimensions();
 
     if let Some(model_str) = args.get("model").and_then(Value::as_str) {

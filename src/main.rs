@@ -128,8 +128,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (format!("{w}x{h}"), w, h)
             } else {
                 let p = path.ok_or_else(|| "Provide an image path or --dims WxH".to_string())?;
-                let img = image::open(&p)
-                    .map_err(|e| format!("failed to open '{}': {e}", p.display()))?;
+                let img = pixeltoken::io::open_with_orientation(&p).map_err(|e| e.to_string())?;
                 let (w, h) = img.dimensions();
                 (p.display().to_string(), w, h)
             };
@@ -314,12 +313,13 @@ fn print_inspect_table(label: &str, w: u32, h: u32, estimates: &[TokenEstimate])
             Some((c, r)) => format!("{c}x{r}"),
             None => "-".to_string(),
         };
-        let tip = match &e.recommended_snap {
-            Some(s) => format!(
+        let tip = match (&e.recommended_snap, &e.note) {
+            (Some(s), _) => format!(
                 "{}x{} -> {} tok (-{:.1}%)",
                 s.width, s.height, s.tokens, s.savings_pct
             ),
-            None => "-".to_string(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => "-".to_string(),
         };
         println!(
             "{:<20} {:<11} {:<8} {:>8} {:>7.1}%  {}",
