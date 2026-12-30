@@ -1,5 +1,5 @@
-//! Vision LLM token estimation, ViT tile-aligned image optimization, smart dead-border
-//! cropping, and a stdio MCP server.
+//! Transparent local vision API proxy, exact 2026 multimodal token estimator, strict
+//! dead-border cropper, 1:1 computer-use coordinate mapper, and stdio MCP server.
 
 pub mod bench;
 pub mod crop;
@@ -7,6 +7,7 @@ pub mod io;
 pub mod mcp;
 pub mod model;
 pub mod optimize;
+pub mod proxy;
 
 use thiserror::Error;
 

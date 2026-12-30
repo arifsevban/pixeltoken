@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -9,12 +10,13 @@ use pixeltoken::crop::CropConfig;
 use pixeltoken::mcp;
 use pixeltoken::model::{estimate_all, estimate_tokens, TokenEstimate, VisionModel};
 use pixeltoken::optimize::{optimize_file, OptimizeOptions, OutputFormat};
+use pixeltoken::proxy::{self, ProxyConfig};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pixeltoken",
     version,
-    about = "Cut vision LLM token costs with ViT tile-aligned resizing, smart border cropping, and an MCP server."
+    about = "Transparent local vision API proxy, exact 2026 multimodal token estimator, 1:1 coordinate mapper, and stdio MCP server."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,13 +25,48 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect vision token cost and ViT tile waste for an image (or raw WxH dimensions).
+    /// Run a transparent local HTTP proxy for Anthropic & OpenAI vision APIs.
+    Proxy {
+        /// Local address and port to listen on.
+        #[arg(short, long, default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+
+        /// Target max vision tokens per image (0 disables cap; keeps border crop & tile snap).
+        #[arg(short, long, default_value_t = 1600, value_name = "TOKENS")]
+        budget: u64,
+
+        /// Disable strictly uniform dead-border trimming.
+        #[arg(long)]
+        no_crop: bool,
+
+        /// Output image format for rewritten payloads.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Auto)]
+        format: OutputFormat,
+
+        /// JPEG quality (1-100) when encoding JPEG.
+        #[arg(long, default_value_t = 88)]
+        quality: u8,
+
+        /// Upstream base URL for Anthropic /v1/messages traffic.
+        #[arg(long, default_value = "https://api.anthropic.com")]
+        anthropic_upstream: String,
+
+        /// Upstream base URL for OpenAI-compatible /v1/* traffic.
+        #[arg(long, default_value = "https://api.openai.com")]
+        openai_upstream: String,
+
+        /// Suppress per-request stderr telemetry logs.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+
+    /// Inspect vision token cost, $/1k image pricing, and ViT tile waste for an image (or WxH).
     Inspect {
         /// Path to an image file (PNG, JPEG, or WebP).
         #[arg(required_unless_present = "dims")]
         path: Option<PathBuf>,
 
-        /// Inspect raw dimensions without a file, e.g. --dims 1920x1080.
+        /// Inspect raw dimensions without a file, e.g. --dims 3840x2160.
         #[arg(long, value_name = "WxH")]
         dims: Option<String>,
 
@@ -42,7 +79,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Optimize an image for a target vision model (tile-aligned resize + optional border crop).
+    /// Optimize an image for a target vision model (budget/tile resize + optional border crop).
     Optimize {
         /// Source image path.
         input: PathBuf,
@@ -59,7 +96,7 @@ enum Commands {
         #[arg(short, long, value_name = "TOKENS")]
         budget: Option<u64>,
 
-        /// Disable uniform dead-border trimming.
+        /// Disable strictly uniform dead-border trimming.
         #[arg(long)]
         no_crop: bool,
 
@@ -82,14 +119,14 @@ enum Commands {
         dir: PathBuf,
 
         /// Target vision model tokenizer.
-        #[arg(short, long, value_enum, default_value_t = VisionModel::Openai)]
+        #[arg(short, long, value_enum, default_value_t = VisionModel::Claude)]
         model: VisionModel,
 
         /// Optional hard vision token cap.
         #[arg(short, long, value_name = "TOKENS")]
         budget: Option<u64>,
 
-        /// Disable uniform dead-border trimming.
+        /// Disable strictly uniform dead-border trimming.
         #[arg(long)]
         no_crop: bool,
 
@@ -117,6 +154,33 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Proxy {
+            listen,
+            budget,
+            no_crop,
+            format,
+            quality,
+            anthropic_upstream,
+            openai_upstream,
+            quiet,
+        } => {
+            let cfg = ProxyConfig {
+                listen,
+                budget: if budget == 0 { None } else { Some(budget) },
+                crop_borders: !no_crop,
+                format,
+                jpeg_quality: quality,
+                anthropic_upstream,
+                openai_upstream,
+                quiet,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to start async runtime: {e}"))?;
+            rt.block_on(proxy::serve(cfg))
+        }
+
         Commands::Inspect {
             path,
             dims,
@@ -199,6 +263,22 @@ fn run(cli: Cli) -> Result<(), String> {
                     report.after_tokens,
                     report.tokens_saved,
                     report.token_savings_pct
+                );
+                if let (Some(before_usd), Some(after_usd)) = (
+                    report.model.cost_usd(report.before_tokens),
+                    report.model.cost_usd(report.after_tokens),
+                ) {
+                    let b_1k = before_usd * 1000.0;
+                    let a_1k = after_usd * 1000.0;
+                    let saved_1k = (b_1k - a_1k).max(0.0);
+                    println!("  cost   : ${b_1k:.2} -> ${a_1k:.2} / 1k imgs (-${saved_1k:.2})");
+                }
+                println!(
+                    "  coord  : crop=({},{}) scale=({:.4},{:.4})",
+                    report.coordinate_map.crop_x,
+                    report.coordinate_map.crop_y,
+                    report.coordinate_map.scale_x,
+                    report.coordinate_map.scale_y
                 );
                 println!(
                     "  size   : {} -> {} ({:+.1}%)",
@@ -304,13 +384,17 @@ fn parse_dims(raw: &str) -> Result<(u32, u32), String> {
 fn print_inspect_table(label: &str, w: u32, h: u32, estimates: &[TokenEstimate]) {
     println!("pixeltoken inspect · {label} ({w}x{h})");
     println!(
-        "{:<20} {:<11} {:<8} {:>8} {:>8}  Tile Snap Tip",
-        "Model", "Effective", "Grid", "Tokens", "Waste"
+        "{:<18} {:<11} {:<7} {:>7} {:>8} {:>7}  Notes / Tile Snap",
+        "Model", "Effective", "Grid", "Tokens", "$/1k", "Waste"
     );
-    println!("{}", "-".repeat(82));
+    println!("{}", "-".repeat(92));
     for e in estimates {
         let grid = match e.grid {
             Some((c, r)) => format!("{c}x{r}"),
+            None => "-".to_string(),
+        };
+        let cost_1k = match e.model.cost_usd(e.tokens) {
+            Some(usd) => format!("${:.2}", usd * 1000.0),
             None => "-".to_string(),
         };
         let tip = match (&e.recommended_snap, &e.note) {
@@ -322,11 +406,12 @@ fn print_inspect_table(label: &str, w: u32, h: u32, estimates: &[TokenEstimate])
             (None, None) => "-".to_string(),
         };
         println!(
-            "{:<20} {:<11} {:<8} {:>8} {:>7.1}%  {}",
+            "{:<18} {:<11} {:<7} {:>7} {:>8} {:>6.1}%  {}",
             e.model.display_name(),
             format!("{}x{}", e.effective_width, e.effective_height),
             grid,
             e.tokens,
+            cost_1k,
             e.tile_waste_pct,
             tip
         );

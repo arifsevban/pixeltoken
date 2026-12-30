@@ -1,22 +1,30 @@
 [package]
 name = "pixeltoken"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
-rust-version = "1.75"
-description = "Cut vision LLM token costs by up to 75% with ViT tile-aligned resizing, smart UI border cropping, and an MCP server."
+rust-version = "1.80"
+description = "Transparent local API proxy, CLI, and MCP server that cuts Claude Opus 5.6 and GPT-6.3 Astra vision token costs while preserving 1:1 click coordinates."
 license = "MIT"
 repository = "https://github.com/arifsevban/pixeltoken"
-homepage = "https://github.com/arifsevban/pixeltoken"
 readme = "README.md"
-keywords = ["llm", "vision", "tokens", "mcp", "image"]
+keywords = ["llm", "vision", "tokens", "proxy", "mcp"]
 categories = ["command-line-utilities", "multimedia::images", "development-tools"]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
+http-body-util = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal"] }
+
+[dev-dependencies]
+bytes = "1.10"
+futures-util = "0.3"
 
 [profile.release]
 opt-level = 3

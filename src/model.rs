@@ -130,6 +130,67 @@ impl VisionModel {
     pub const fn scales_with_dimensions(self) -> bool {
         !matches!(self, VisionModel::Gemini)
     }
+
+    /// Reference standard input token price in USD per 1M tokens (checked December 2026).
+    /// Returns `None` for model families where pricing depends on self-hosting or tier.
+    pub const fn input_usd_per_million(self) -> Option<f64> {
+        match self {
+            VisionModel::Claude => Some(4.0),       // Claude Opus 5.6
+            VisionModel::ClaudeLegacy => Some(3.0), // Standard tier reference
+            VisionModel::Gpt63Astra => Some(8.0),   // Standard <=272K context ($16 above 272K)
+            VisionModel::Openai => Some(2.5),       // GPT-4o / 4.1 tile reference
+            VisionModel::OpenaiPatch => None,
+            VisionModel::Gemini => Some(3.0), // Gemini 4 Neon
+            VisionModel::Gemini25 => Some(1.25),
+            VisionModel::Qwen => None,
+        }
+    }
+
+    /// Estimated input cost in USD for `tokens` on this model.
+    pub fn cost_usd(self, tokens: u64) -> Option<f64> {
+        self.input_usd_per_million()
+            .map(|rate| (tokens as f64) * rate / 1_000_000.0)
+    }
+
+    /// Infers the matching vision tokenizer from a raw API `model` string
+    /// (e.g. `"claude-opus-5-6"`, `"gpt-6.3-astra"`, `"gpt-4o-2024-11-20"`, `"gemini-4-neon"`).
+    pub fn from_api_model_id(api_model: &str, fallback: VisionModel) -> Self {
+        let m = api_model.trim().to_ascii_lowercase();
+        if m.contains("claude") {
+            if m.contains("haiku")
+                || m.contains("3-5")
+                || m.contains("3.5")
+                || m.contains("3-7")
+                || m.contains("4-5")
+                || m.contains("4-6")
+                || m.contains("4.5")
+                || m.contains("4.6")
+            {
+                return VisionModel::ClaudeLegacy;
+            }
+            return VisionModel::Claude;
+        }
+        if m.contains("astra") || m.contains("gpt-6") {
+            return VisionModel::Gpt63Astra;
+        }
+        if m.contains("gpt-4.1-mini") || m.contains("gpt-4.1-nano") || m.contains("o4-mini") {
+            return VisionModel::OpenaiPatch;
+        }
+        if m.contains("gpt-4") || m.contains("gpt-5") || m.starts_with("o1") || m.starts_with("o3")
+        {
+            return VisionModel::Openai;
+        }
+        if m.contains("gemini-2.5") || m.contains("gemini-2.0") {
+            return VisionModel::Gemini25;
+        }
+        if m.contains("gemini") {
+            return VisionModel::Gemini;
+        }
+        if m.contains("qwen") {
+            return VisionModel::Qwen;
+        }
+        fallback
+    }
 }
 
 impl fmt::Display for VisionModel {

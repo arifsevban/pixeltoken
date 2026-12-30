@@ -1,5 +1,6 @@
-//! Image optimization pipeline: optional dead-border crop, ViT tile-aligned or token-budget
-//! resizing with Lanczos3, and clean output encoding.
+//! Image optimization pipeline: optional strict dead-border crop, ViT tile-aligned or
+//! token-budget resizing with Lanczos3, 1:1 coordinate mapping for computer-use agents,
+//! and clean in-memory or file-based encoding.
 
 use std::fs;
 use std::io::Cursor;
@@ -40,14 +41,48 @@ impl FromStr for OutputFormat {
     }
 }
 
+/// Exact affine transform between optimized image coordinates (what the vision model sees)
+/// and original image coordinates (what a computer-use agent clicks on the real screen).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CoordinateMap {
+    /// Pixels trimmed from the left edge before resizing.
+    pub crop_x: u32,
+    /// Pixels trimmed from the top edge before resizing.
+    pub crop_y: u32,
+    /// Width of the cropped region prior to scaling.
+    pub cropped_width: u32,
+    /// Height of the cropped region prior to scaling.
+    pub cropped_height: u32,
+    /// Horizontal scale factor (`after_width / cropped_width`).
+    pub scale_x: f64,
+    /// Vertical scale factor (`after_height / cropped_height`).
+    pub scale_y: f64,
+}
+
+impl CoordinateMap {
+    /// Maps a point `(x, y)` predicted on the optimized image back to original pixel coordinates.
+    pub fn to_original(&self, x: f64, y: f64) -> (f64, f64) {
+        let orig_x = self.crop_x as f64 + (x / self.scale_x);
+        let orig_y = self.crop_y as f64 + (y / self.scale_y);
+        (orig_x, orig_y)
+    }
+
+    /// Maps a point `(orig_x, orig_y)` from the original image into optimized image coordinates.
+    pub fn from_original(&self, orig_x: f64, orig_y: f64) -> (f64, f64) {
+        let x = (orig_x - self.crop_x as f64) * self.scale_x;
+        let y = (orig_y - self.crop_y as f64) * self.scale_y;
+        (x, y)
+    }
+}
+
 /// Options controlling image optimization.
 #[derive(Debug, Clone)]
 pub struct OptimizeOptions {
     pub model: VisionModel,
-    /// Optional hard token cap. When omitted, aligns to optimal ViT tile boundaries
-    /// (and scales down oversized inputs to the model's effective maximum).
+    /// Optional hard token cap. When omitted, scales down oversized inputs to the model's
+    /// effective maximum and aligns coarse-tile models when waste >= 20%.
     pub max_tokens: Option<u64>,
-    /// Trim uniform dead outer borders before resizing.
+    /// Trim strictly uniform dead outer borders before resizing.
     pub crop_borders: bool,
     pub crop_config: CropConfig,
     pub format: OutputFormat,
@@ -68,7 +103,26 @@ impl Default for OptimizeOptions {
     }
 }
 
-/// Summary of an optimization run.
+/// In-memory optimization output used by both the file CLI and the HTTP proxy.
+#[derive(Debug, Clone)]
+pub struct OptimizedBytes {
+    pub bytes: Vec<u8>,
+    pub format: ImageFormat,
+    pub media_type: &'static str,
+    pub changed: bool,
+    pub before_width: u32,
+    pub before_height: u32,
+    pub after_width: u32,
+    pub after_height: u32,
+    pub crop_rect: Option<CropRect>,
+    pub coordinate_map: CoordinateMap,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+/// Summary of an optimization run written to disk or returned via CLI/MCP JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimizeReport {
     pub input_path: String,
@@ -79,6 +133,7 @@ pub struct OptimizeReport {
     pub after_width: u32,
     pub after_height: u32,
     pub crop_rect: Option<CropRect>,
+    pub coordinate_map: CoordinateMap,
     pub before_tokens: u64,
     pub after_tokens: u64,
     pub tokens_saved: u64,
@@ -88,21 +143,18 @@ pub struct OptimizeReport {
     pub byte_savings_pct: f64,
 }
 
-/// Optimize an image on disk and write the result to `output` (or a derived path beside `input`).
-pub fn optimize_file(
-    input: &Path,
-    output: Option<&Path>,
+/// Optimizes raw image bytes completely in memory (zero disk I/O).
+///
+/// If the image already fits within the target dimensions and no border was trimmed (and format
+/// is `OutputFormat::Auto`), returns the original bytes untouched with `changed = false`.
+pub fn optimize_bytes(
+    raw_bytes: &[u8],
+    label: &str,
     opts: &OptimizeOptions,
-) -> Result<OptimizeReport> {
-    let raw_bytes = fs::read(input).map_err(|source| PixelTokenError::Io {
-        path: input.display().to_string(),
-        source,
-    })?;
+    output_hint: Option<&Path>,
+) -> Result<OptimizedBytes> {
     let before_bytes = raw_bytes.len() as u64;
-
-    let (img, src_format) =
-        crate::io::decode_with_orientation(&raw_bytes, &input.display().to_string())?;
-
+    let (img, src_format) = crate::io::decode_with_orientation(raw_bytes, label)?;
     let (before_w, before_h) = img.dimensions();
     let before_est = estimate_tokens(opts.model, before_w, before_h)?;
 
@@ -116,7 +168,8 @@ pub fn optimize_file(
     let (target_w, target_h) =
         compute_target_dimensions(opts.model, cur_w, cur_h, opts.max_tokens)?;
 
-    let final_img = if (target_w, target_h) != (cur_w, cur_h) {
+    let resized = (target_w, target_h) != (cur_w, cur_h);
+    let final_img = if resized {
         working.resize_exact(target_w, target_h, FilterType::Lanczos3)
     } else {
         working
@@ -125,33 +178,119 @@ pub fn optimize_file(
     let (after_w, after_h) = final_img.dimensions();
     let after_est = estimate_tokens(opts.model, after_w, after_h)?;
 
-    let target_format = resolve_format(opts.format, src_format, output);
-    let out_path = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_output_path(input, target_format),
+    let (crop_x, crop_y) = crop_rect.map_or((0, 0), |r| (r.x, r.y));
+    let coordinate_map = CoordinateMap {
+        crop_x,
+        crop_y,
+        cropped_width: cur_w,
+        cropped_height: cur_h,
+        scale_x: after_w as f64 / cur_w as f64,
+        scale_y: after_h as f64 / cur_h as f64,
     };
 
-    let encoded = encode_image(&final_img, target_format, opts.jpeg_quality, &out_path)?;
+    let target_format = resolve_format(opts.format, src_format, output_hint);
+    let format_changed = target_format != src_format;
+    let changed = crop_rect.is_some() || resized || format_changed;
+
+    let (out_bytes, out_format) = if !changed {
+        (raw_bytes.to_vec(), src_format)
+    } else {
+        let encoded = encode_image(
+            &final_img,
+            target_format,
+            opts.jpeg_quality,
+            Path::new(label),
+        )?;
+        // Never emit a worse payload if token count didn't drop and bytes grew (unless format was explicitly requested).
+        if after_est.tokens >= before_est.tokens
+            && encoded.len() as u64 >= before_bytes
+            && !format_changed
+        {
+            return Ok(OptimizedBytes {
+                bytes: raw_bytes.to_vec(),
+                format: src_format,
+                media_type: format_to_mime(src_format),
+                changed: false,
+                before_width: before_w,
+                before_height: before_h,
+                after_width: before_w,
+                after_height: before_h,
+                crop_rect: None,
+                coordinate_map: CoordinateMap {
+                    crop_x: 0,
+                    crop_y: 0,
+                    cropped_width: before_w,
+                    cropped_height: before_h,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                },
+                before_tokens: before_est.tokens,
+                after_tokens: before_est.tokens,
+                before_bytes,
+                after_bytes: before_bytes,
+            });
+        }
+        (encoded, target_format)
+    };
+
+    let after_bytes = out_bytes.len() as u64;
+    Ok(OptimizedBytes {
+        bytes: out_bytes,
+        format: out_format,
+        media_type: format_to_mime(out_format),
+        changed,
+        before_width: before_w,
+        before_height: before_h,
+        after_width: after_w,
+        after_height: after_h,
+        crop_rect,
+        coordinate_map,
+        before_tokens: before_est.tokens,
+        after_tokens: after_est.tokens,
+        before_bytes,
+        after_bytes,
+    })
+}
+
+/// Optimize an image on disk and write the result to `output` (or a derived path beside `input`).
+pub fn optimize_file(
+    input: &Path,
+    output: Option<&Path>,
+    opts: &OptimizeOptions,
+) -> Result<OptimizeReport> {
+    let raw_bytes = fs::read(input).map_err(|source| PixelTokenError::Io {
+        path: input.display().to_string(),
+        source,
+    })?;
+
+    let res = optimize_bytes(&raw_bytes, &input.display().to_string(), opts, output)?;
+
+    let out_path = match output {
+        Some(p) => p.to_path_buf(),
+        None => default_output_path(input, res.format),
+    };
+
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|source| PixelTokenError::Io {
             path: parent.display().to_string(),
             source,
         })?;
     }
-    fs::write(&out_path, &encoded).map_err(|source| PixelTokenError::Io {
+    fs::write(&out_path, &res.bytes).map_err(|source| PixelTokenError::Io {
         path: out_path.display().to_string(),
         source,
     })?;
 
-    let after_bytes = encoded.len() as u64;
-    let tokens_saved = before_est.tokens.saturating_sub(after_est.tokens);
-    let token_savings_pct = if before_est.tokens > 0 {
-        ((tokens_saved as f64 / before_est.tokens as f64) * 1000.0).round() / 10.0
+    let tokens_saved = res.before_tokens.saturating_sub(res.after_tokens);
+    let token_savings_pct = if res.before_tokens > 0 {
+        ((tokens_saved as f64 / res.before_tokens as f64) * 1000.0).round() / 10.0
     } else {
         0.0
     };
-    let byte_savings_pct = if before_bytes > 0 {
-        (((before_bytes as f64 - after_bytes as f64) / before_bytes as f64) * 1000.0).round() / 10.0
+    let byte_savings_pct = if res.before_bytes > 0 {
+        (((res.before_bytes as f64 - res.after_bytes as f64) / res.before_bytes as f64) * 1000.0)
+            .round()
+            / 10.0
     } else {
         0.0
     };
@@ -160,17 +299,18 @@ pub fn optimize_file(
         input_path: input.display().to_string(),
         output_path: out_path.display().to_string(),
         model: opts.model,
-        before_width: before_w,
-        before_height: before_h,
-        after_width: after_w,
-        after_height: after_h,
-        crop_rect,
-        before_tokens: before_est.tokens,
-        after_tokens: after_est.tokens,
+        before_width: res.before_width,
+        before_height: res.before_height,
+        after_width: res.after_width,
+        after_height: res.after_height,
+        crop_rect: res.crop_rect,
+        coordinate_map: res.coordinate_map,
+        before_tokens: res.before_tokens,
+        after_tokens: res.after_tokens,
         tokens_saved,
         token_savings_pct,
-        before_bytes,
-        after_bytes,
+        before_bytes: res.before_bytes,
+        after_bytes: res.after_bytes,
         byte_savings_pct,
     })
 }
@@ -194,8 +334,8 @@ pub fn compute_target_dimensions(
         est.effective_height.min(height),
     );
 
-    // For tile-based models (OpenAI 512px, Gemini 768px), snap to a clean tile boundary if
-    // the image is paying for mostly-empty overflow tiles (waste >= 20%).
+    // For coarse tile-based models (OpenAI 512px, Gemini 2.5 768px), snap to a clean tile
+    // boundary if the image is paying for mostly-empty overflow tiles (waste >= 20%).
     if est.tile_waste_pct >= 20.0 {
         if let Some(snap) = find_tile_snap(model, tw, th, est.tokens) {
             tw = snap.width;
@@ -204,6 +344,15 @@ pub fn compute_target_dimensions(
     }
 
     Ok((tw.max(1), th.max(1)))
+}
+
+/// MIME media type string for an [`ImageFormat`].
+pub const fn format_to_mime(fmt: ImageFormat) -> &'static str {
+    match fmt {
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::WebP => "image/webp",
+        _ => "image/png",
+    }
 }
 
 fn resolve_format(
@@ -286,4 +435,28 @@ fn encode_image(
         }
     }
     Ok(buf.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinate_map_round_trips_exact_screen_clicks() {
+        let cmap = CoordinateMap {
+            crop_x: 100,
+            crop_y: 50,
+            cropped_width: 1600,
+            cropped_height: 800,
+            scale_x: 0.5,
+            scale_y: 0.5,
+        };
+        let (ox, oy) = cmap.to_original(400.0, 200.0);
+        assert!((ox - 900.0).abs() < 1e-6);
+        assert!((oy - 450.0).abs() < 1e-6);
+
+        let (rx, ry) = cmap.from_original(ox, oy);
+        assert!((rx - 400.0).abs() < 1e-6);
+        assert!((ry - 200.0).abs() < 1e-6);
+    }
 }

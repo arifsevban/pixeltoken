@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 240" width="940" height="240" role="img" aria-label="pixeltoken local HTTP proxy request flow reducing 4K screenshot token costs for Claude Opus 5.6 and GPT-6.3 Astra">
+  <defs>
+    <marker id="arrow-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#0969da"/>
+    </marker>
+  </defs>
+
+  <rect width="940" height="240" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+
+  <!-- Stage 1: Agent / SDK -->
+  <rect x="24" y="34" width="254" height="156" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="40" y="57" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6">AGENT / SDK</text>
+  <text x="40" y="79" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Claude Code · Codex · App</text>
+  <line x1="40" y1="92" x2="262" y2="92" stroke="#d8dee4" stroke-width="1"/>
+
+  <text x="40" y="112" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">4K screenshot (3840x2160)</text>
+  <text x="40" y="131" fill="#cf222e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Opus 5.6</text>
+  <text x="108" y="131" fill="#cf222e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">4,784 tok ($19.14/1k)</text>
+  <text x="40" y="149" fill="#cf222e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Astra</text>
+  <text x="108" y="149" fill="#cf222e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">2,931 tok ($23.45/1k)</text>
+  <text x="40" y="175" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">ANTHROPIC_BASE_URL · OPENAI_BASE_URL</text>
+
+  <!-- Arrow 1 -->
+  <line x1="278" y1="112" x2="332" y2="112" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrow-light)"/>
+  <text x="305" y="102" text-anchor="middle" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">JSON</text>
+
+  <!-- Stage 2: pixeltoken proxy -->
+  <rect x="338" y="22" width="264" height="180" rx="6" fill="#f6f8fa" stroke="#0969da" stroke-width="1.5"/>
+  <text x="354" y="45" fill="#0969da" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6">LOCAL PROXY · 127.0.0.1:8787</text>
+  <text x="354" y="67" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">pixeltoken proxy</text>
+  <line x1="354" y1="80" x2="586" y2="80" stroke="#d8dee4" stroke-width="1"/>
+
+  <text x="354" y="100" fill="#24292f" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">1. detect API model ID</text>
+  <text x="354" y="119" fill="#24292f" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">2. EXIF orient + strict crop</text>
+  <text x="354" y="138" fill="#24292f" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">3. Lanczos3 resize &lt;= budget</text>
+  <text x="354" y="157" fill="#24292f" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">4. check 20-img / 272K cliffs</text>
+  <line x1="354" y1="170" x2="586" y2="170" stroke="#d8dee4" stroke-width="1"/>
+  <text x="354" y="188" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">in-memory · zero disk I/O · SSE stream</text>
+
+  <!-- Arrow 2 -->
+  <line x1="602" y1="112" x2="656" y2="112" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrow-light)"/>
+  <text x="629" y="102" text-anchor="middle" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">opt</text>
+
+  <!-- Stage 3: Upstream API -->
+  <rect x="662" y="34" width="254" height="156" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="678" y="57" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6">UPSTREAM API</text>
+  <text x="678" y="79" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Anthropic · OpenAI</text>
+  <line x1="678" y1="92" x2="900" y2="92" stroke="#d8dee4" stroke-width="1"/>
+
+  <text x="678" y="112" fill="#57606a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">default --budget 1600</text>
+  <text x="678" y="131" fill="#1a7f37" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Opus 5.6</text>
+  <text x="746" y="131" fill="#1a7f37" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">1,590 tok (-66.8%)</text>
+  <text x="678" y="149" fill="#1a7f37" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Astra</text>
+  <text x="746" y="149" fill="#1a7f37" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">1,588 tok (-45.8%)</text>
+  <text x="678" y="175" fill="#6e7781" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">x-pixeltoken-tokens-saved header</text>
+
+  <!-- Footer caption -->
+  <text x="470" y="224" text-anchor="middle" fill="#57606a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Zero SDK code changes. Text-only requests, malformed payloads, and SSE streams pass through untouched.</text>
+</svg>
