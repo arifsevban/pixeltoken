@@ -77,14 +77,13 @@ $env:OPENAI_BASE_URL = "http://127.0.0.1:8787/v1"
 
 What `pixeltoken proxy` handles automatically:
 - **Anthropic Messages API (`/v1/messages`)**: rewrites base64 images inside both `messages[].content[]` and nested `tool_result.content[]` blocks (how Claude Code and browser agents attach screenshots).
-- **OpenAI Chat Completions (`/v1/chat/completions`) & Responses API (`/v1/responses`)**: rewrites base64 `image_url` and `input_image` data URIs while respecting explicit `"detail": "low"` blocks untouched.
-- **Zero-buffer SSE streaming**: upstream `text/event-stream` responses stream directly chunk-by-chunk with original auth and rate-limit headers preserved.
-- **Fail-open safety**: text-only requests bypass JSON parsing completely; malformed payloads or unsupported formats (e.g. GIF) pass through byte-for-byte untouched.
-- **API wall guards & telemetry**: logs per-request token & USD savings to stderr, sets `x-pixeltoken-tokens-saved` response headers, and warns on Anthropic `>20` images, `>10 MB` base64 images, and GPT-6.3 Astra `>272K` context cliffs (`x-pixeltoken-warning`).
-- **Coordinate mapping (non-streaming + header)**:
+- **OpenAI Chat Completions (`/v1/chat/completions`) & Responses API (`/v1/responses`)**: rewrites base64 `image_url` and `input_image` data URIs while respecting explicit `"detail": "low"` blocks untouched. *(Gemini native endpoints are inspect-only.)*
+- **Gzip request decoding & fail-open safety**: gzip-compressed JSON request bodies are decompressed and rewritten transparently (unsupported encodings like `br`/`zstd` are logged and marked with `x-pixeltoken-bypass: compressed-request`). Text-only requests bypass JSON parsing completely; malformed payloads or unsupported image formats (e.g. GIF) pass through unchanged.
+- **API wall guards & cache-adjusted telemetry**: logs both **uncached** and **cache-read** reference savings to stderr, sets `x-pixeltoken-tokens-saved` response headers, and warns on Anthropic `>20` images, `>10 MB` base64 images, and GPT-6.3 Astra `>272K` context cliffs (`x-pixeltoken-warning`).
+- **Computer-use coordinate remapping (JSON + streaming SSE + headers)**:
   - **Non-streaming JSON responses:** automatically remaps Anthropic `tool_use` (`name: "computer"` `input.coordinate` / `input.start_coordinate`) and OpenAI Responses API `computer_call` (`action.x`, `action.y`, `action.path`) back to original screen pixels using the latest image's transform, and sets `x-pixeltoken-coords-remapped`.
-  - **Streaming SSE responses (`text/event-stream`):** remain zero-buffer and are **not** rewritten inline; `x-pixeltoken-coord-map` (JSON transform for the latest image, plus `x-pixeltoken-coord-maps` array when multiple images are sent) is attached to every response so clients can apply `orig = crop + (coord / scale)` themselves.
-  - **Multi-image note:** automatic remapping uses the last image in the request; if your agent clicks on an earlier screenshot in the same request, read `x-pixeltoken-coord-maps`.
+  - **Streaming SSE responses (`text/event-stream`):** normal text events stream immediately with low latency. Only Anthropic `computer` `input_json_delta` chunks are buffered until `content_block_stop`, and OpenAI `response.output_item.done` / `response.function_call_arguments.done` computer-call events are rewritten inline before emitting (`x-pixeltoken-stream-remap: active`; disable with `--no-remap-stream`). Malformed JSON fails open verbatim.
+  - **Headers & multi-image scope:** every image response carries `x-pixeltoken-coord-map` (latest image transform). Requests with multiple images using different transforms also set `x-pixeltoken-coord-map-scope: last-image` and `x-pixeltoken-coord-maps` (up to 16 images / 4 KB).
 
 Proxy options:
 ```bash
@@ -94,6 +93,7 @@ pixeltoken proxy \
   --format auto \
   --openai-upstream https://api.openai.com \
   --anthropic-upstream https://api.anthropic.com
+# Add --no-remap-stream to pass SSE chunks through without inline coordinate rewriting.
 ```
 
 Check liveness at `GET http://127.0.0.1:8787/_pixeltoken/health`.
@@ -139,11 +139,38 @@ orig_x = crop_x + (x / scale_x)
 orig_y = crop_y + (y / scale_y)
 ```
 
-#### Benchmark a directory (dry-run)
+#### Benchmark a directory (dry-run, cache-adjusted)
 
 ```bash
-pixeltoken bench ./screenshots --model claude --budget 1600 --markdown
+pixeltoken bench ./screenshots --model claude --budget 1600 --cache-ratio 0.8 --markdown
 ```
+
+Reproducible output on a 4-image test set (`3840×2160`, `1920×1080`, `2560×1080`, `1080×1920`):
+
+| File | Before | After | Tokens Before | Tokens After | Saved |
+|---|---|---|---:|---:|---:|
+| `fhd_1080p.png` | 1920x1080 | 1484x835 | 2691 | 1590 | -40.9% |
+| `portrait_mobile.png` | 1080x1920 | 835x1484 | 2691 | 1590 | -40.9% |
+| `uhd_4k.png` | 3840x2160 | 1484x835 | 4784 | 1590 | -66.8% |
+| `ultrawide.png` | 2560x1080 | 1708x720 | 3588 | 1586 | -55.8% |
+| **Total (4 files)** | | | **13754** | **6356** | **-53.8%** |
+
+Est. savings per 1k images: **-$7.40** uncached · **-$0.74** cache-read · **-$2.07** blended (`cache_ratio=0.80`)
+
+---
+
+### How `pixeltoken` Compares
+
+| Category | Examples | Primary Target | Computer-Use Click Coordinates |
+|---|---|---|---|
+| **Text-compression proxies** | `rtk`, `headroom`, `pxpipe` | CLI output, tool logs, and text context | Do not resize images or remap screen coordinates |
+| **Image-only proxies** | `token0` | Basic image payload downsizing | Typically skip computer-use screenshots to avoid breaking clicks |
+| **`pixeltoken`** | this repo | Vision API tokens (`claude`, `gpt-6.3-astra`, tile models) + API wall guards | **Remaps clicks inline** (JSON + streaming SSE) and exposes `x-pixeltoken-coord-map` |
+
+> **Honest trade-offs (read before enabling):**
+> - **Prompt caching:** If 80–90% of your repeated screenshot tokens hit prompt cache (`0.1×` on Anthropic, `0.5×` on OpenAI), real dollar savings are much smaller than uncached headline rates — always check `--cache-ratio` output.
+> - **Streaming remap scope:** `pixeltoken` buffers only `tool_use` (`name: "computer"`) `input_json_delta` chunks until `content_block_stop` and handles OpenAI `computer_call` / `function_call_arguments.done` events. Non-standard custom tool schemas should read `x-pixeltoken-coord-map` directly.
+> - **Dense IDE / OCR text:** Aggressive caps (`--budget 800`–`1200`) soften tiny 8pt code or table text. Use `--budget 2400`–`3200` for OCR-heavy tasks or `--budget 0` for border trimming + cliff warnings only.
 
 ---
 
@@ -168,13 +195,13 @@ pixeltoken bench ./screenshots --model claude --budget 1600 --markdown
 
 | Model Flag | Reference Input Rate | Provider Rule |
 |---|---:|---|
-| `claude` | `$4.00/1M` | **Claude Opus 5.6 / 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens |
-| `claude-legacy` | `$3.00/1M` | **Claude standard / earlier Haiku tier:** `28×28` patches, max long edge `1568px`, max `1,568` tokens |
+| `claude` | `$4.00/1M` (`$0.40` cache) | **Claude Opus 5.6 / Sonnet 5.6 / 4.7+ high-res tier:** `28×28` patches (`ceil(w/28) × ceil(h/28)`), max long edge `2576px`, max `4,784` tokens |
+| `claude-legacy` | `$3.00/1M` (`$0.30` cache) | **Claude standard / earlier Haiku tier:** `28×28` patches, max long edge `1568px`, max `1,568` tokens |
 | `gpt-6.3-astra` | `$8.00/1M` *(2× >272K)* | **OpenAI GPT-6.3 Astra (`detail: high`):** `32×32` patches × `1.2`, capped at `2,500` patches / `3,000` tokens |
-| `openai` | `$2.50/1M` | **GPT-4o / GPT-4.1 / GPT-5.1 (`detail: high`):** fit `2048×2048`, shortest side ≤ `768px`, `512×512` tiles, `85 + 170 × tiles` |
-| `openai-patch` | varies | **32×32 patch models (`gpt-4.1-mini`, `o4-mini`):** capped at `1,536` base patches *(model multipliers apply)* |
-| `gemini` | `$3.00/1M` | **Gemini 4 Neon / Gemini 3+:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120`, `ULTRA_HIGH=2,240`) |
-| `gemini-2.5` | `$1.25/1M` | **Gemini 2.5 legacy:** `258` tokens if `w ≤ 384 && h ≤ 384`, else `ceil(w/768) × ceil(h/768) × 258` |
+| `openai` | `$2.50/1M` (`$1.25` cache) | **GPT-4o / GPT-4.1 / GPT-5.1 (`detail: high`):** fit `2048×2048`, shortest side ≤ `768px`, `512×512` tiles, `85 + 170 × tiles` |
+| `openai-patch` | varies | **32×32 patch models (`gpt-5`, `gpt-5-mini`, `gpt-4.1-mini`, `o4-mini`):** capped at `1,536` base patches *(model multipliers apply)* |
+| `gemini` | `$3.00/1M` (`$0.75` cache) | **Gemini 4 Neon / Gemini 3+:** fixed `media_resolution` (`LOW=280`, `MEDIUM=560`, `HIGH=1,120`, `ULTRA_HIGH=2,240`) |
+| `gemini-2.5` | `$1.25/1M` (`$0.31` cache) | **Gemini 2.5 legacy:** `258` tokens if `w ≤ 384 && h ≤ 384`, else `ceil(w/768) × ceil(h/768) × 258` |
 | `qwen` | self-hosted | **Qwen2.5-VL / Qwen3-VL:** dynamic `28×28` patches (`ceil(w/28) × ceil(h/28)`) |
 
 ---
@@ -182,7 +209,7 @@ pixeltoken bench ./screenshots --model claude --budget 1600 --markdown
 ### Built With
 
 - **Rust** (`edition 2021`, single stripped native binary)
-- **axum + tokio + reqwest (rustls)** (streaming HTTP/1.1 local proxy, no OpenSSL native dependency)
+- **axum + tokio + reqwest (rustls) + flate2** (streaming HTTP/1.1 local proxy, gzip decoding, no OpenSSL native dependency)
 - **image** (`png`, `jpeg`, `webp`, EXIF orientation, Lanczos3 resampling)
 - **clap + serde / serde_json + thiserror** (CLI, structured JSON reports, stdio MCP server)
 

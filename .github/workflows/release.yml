@@ -73,8 +73,21 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: dist/*
+      - name: Verify release artifacts
+        run: |
+          ls -lh dist/
+          test "$(ls -1 dist/ | wc -l)" -ge 2
+      - name: Publish GitHub Release (with retry)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+              gh release upload "${{ github.ref_name }}" dist/* --clobber && exit 0
+            else
+              gh release create "${{ github.ref_name }}" dist/* --generate-notes --verify-tag && exit 0
+            fi
+            echo "Release attempt $attempt failed, retrying in 15s..."
+            sleep 15
+          done
+          exit 1

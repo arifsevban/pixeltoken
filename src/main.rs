@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use image::GenericImageView;
 
-use pixeltoken::bench::benchmark_dir;
+use pixeltoken::bench::benchmark_dir_with_cache;
 use pixeltoken::crop::CropConfig;
 use pixeltoken::mcp;
 use pixeltoken::model::{estimate_all, estimate_tokens, TokenEstimate, VisionModel};
@@ -16,7 +16,7 @@ use pixeltoken::proxy::{self, ProxyConfig};
 #[command(
     name = "pixeltoken",
     version,
-    about = "Transparent local vision API proxy, exact 2026 multimodal token estimator, 1:1 coordinate mapper, and stdio MCP server."
+    about = "Transparent local vision API proxy, exact 2026 multimodal token estimator, computer-use coordinate remapper, and stdio MCP server."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run a transparent local HTTP proxy for Anthropic & OpenAI vision APIs.
+    /// Run a transparent local HTTP proxy for Anthropic (/v1/messages) & OpenAI (/v1/chat/completions, /v1/responses). Gemini native endpoints are inspect-only.
     Proxy {
         /// Local address and port to listen on.
         #[arg(short, long, default_value = "127.0.0.1:8787")]
@@ -38,6 +38,10 @@ enum Commands {
         /// Disable strictly uniform dead-border trimming.
         #[arg(long)]
         no_crop: bool,
+
+        /// Disable inline coordinate remapping for streaming SSE responses (headers remain).
+        #[arg(long)]
+        no_remap_stream: bool,
 
         /// Output image format for rewritten payloads.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Auto)]
@@ -130,6 +134,10 @@ enum Commands {
         #[arg(long)]
         no_crop: bool,
 
+        /// Fraction (0.0-1.0) of input tokens assumed served from prompt cache for cost reporting.
+        #[arg(long, default_value_t = 0.0, value_name = "RATIO")]
+        cache_ratio: f64,
+
         /// Print a GitHub-flavored Markdown table.
         #[arg(long)]
         markdown: bool,
@@ -158,6 +166,7 @@ fn run(cli: Cli) -> Result<(), String> {
             listen,
             budget,
             no_crop,
+            no_remap_stream,
             format,
             quality,
             anthropic_upstream,
@@ -168,6 +177,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 listen,
                 budget: if budget == 0 { None } else { Some(budget) },
                 crop_borders: !no_crop,
+                remap_stream: !no_remap_stream,
                 format,
                 jpeg_quality: quality,
                 anthropic_upstream,
@@ -295,11 +305,12 @@ fn run(cli: Cli) -> Result<(), String> {
             model,
             budget,
             no_crop,
+            cache_ratio,
             markdown,
             json,
         } => {
-            let summary =
-                benchmark_dir(&dir, model, budget, !no_crop).map_err(|e| e.to_string())?;
+            let summary = benchmark_dir_with_cache(&dir, model, budget, !no_crop, cache_ratio)
+                .map_err(|e| e.to_string())?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -324,6 +335,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     summary.total_after_tokens,
                     summary.total_saved_pct
                 );
+                if let (Some(u), Some(c), Some(b)) = (
+                    summary.uncached_saved_usd_per_1k,
+                    summary.cache_read_saved_usd_per_1k,
+                    summary.blended_saved_usd_per_1k,
+                ) {
+                    println!(
+                        "\nEst. savings per 1k images: **-${u:.2}** uncached · **-${c:.2}** cache-read · **-${b:.2}** blended (`cache_ratio={:.2}`)",
+                        summary.cache_ratio
+                    );
+                }
             } else {
                 println!(
                     "Benchmark · {} ({} images)",
@@ -356,6 +377,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     summary.total_after_tokens,
                     summary.total_saved_pct
                 );
+                if let (Some(u), Some(c), Some(b)) = (
+                    summary.uncached_saved_usd_per_1k,
+                    summary.cache_read_saved_usd_per_1k,
+                    summary.blended_saved_usd_per_1k,
+                ) {
+                    println!(
+                        "Est. saved / 1k imgs: -${u:.2} uncached | -${c:.2} cache-read | -${b:.2} blended (cache_ratio={:.2})",
+                        summary.cache_ratio
+                    );
+                }
             }
             Ok(())
         }

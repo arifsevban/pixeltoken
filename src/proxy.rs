@@ -15,6 +15,8 @@
 //! - Emits warnings for late-2026 API cost/limit cliffs (Anthropic >20-image cap, >10 MB base64
 //!   image limit, and GPT-6.3 Astra's 272K 2x pricing threshold).
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -27,6 +29,10 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
+use bytes::Bytes;
+use flate2::read::GzDecoder;
+use futures_util::stream;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 
@@ -84,6 +90,8 @@ pub struct ProxyConfig {
     pub format: OutputFormat,
     /// JPEG quality (1..=100) when encoding JPEG.
     pub jpeg_quality: u8,
+    /// Automatically remap computer-use coordinates inside streaming SSE responses (default `true`).
+    pub remap_stream: bool,
     /// Base URL for Anthropic API traffic.
     pub anthropic_upstream: String,
     /// Base URL for OpenAI-compatible API traffic.
@@ -100,6 +108,7 @@ impl Default for ProxyConfig {
             crop_borders: true,
             format: OutputFormat::Auto,
             jpeg_quality: 88,
+            remap_stream: true,
             anthropic_upstream: "https://api.anthropic.com".to_string(),
             openai_upstream: "https://api.openai.com".to_string(),
             quiet: false,
@@ -257,7 +266,11 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         }
     };
 
-    let has_content_encoding = parts.headers.contains_key("content-encoding");
+    let content_encoding = parts
+        .headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
     let is_json = parts
         .headers
         .get("content-type")
@@ -265,15 +278,61 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .map(|ct| ct.to_ascii_lowercase().contains("json"))
         .unwrap_or(false);
 
-    let mut outcome = if !raw_body.is_empty() && !has_content_encoding && is_json {
-        let cfg = state.cfg.clone();
-        let raw_vec = raw_body.to_vec();
-        // Run CPU-bound image decoding/resizing off Tokio's async I/O worker threads.
-        match tokio::task::spawn_blocking(move || rewrite_api_payload(&raw_vec, provider, &cfg))
-            .await
-        {
-            Ok(out) => out,
-            Err(_) => RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model()),
+    let mut strip_content_encoding = false;
+    let mut bypass_reason: Option<&'static str> = None;
+
+    let mut outcome = if !raw_body.is_empty() && is_json {
+        match content_encoding.as_deref() {
+            None | Some("") | Some("identity") => {
+                let cfg = state.cfg.clone();
+                let raw_vec = raw_body.to_vec();
+                match tokio::task::spawn_blocking(move || {
+                    rewrite_api_payload(&raw_vec, provider, &cfg)
+                })
+                .await
+                {
+                    Ok(out) => out,
+                    Err(_) => {
+                        RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model())
+                    }
+                }
+            }
+            Some("gzip") => match gunzip_bounded(&raw_body, MAX_PROXY_BODY_BYTES) {
+                Some(decompressed) => {
+                    let cfg = state.cfg.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        rewrite_api_payload(&decompressed, provider, &cfg)
+                    })
+                    .await
+                    {
+                        Ok(out) if out.modified => {
+                            strip_content_encoding = true;
+                            out
+                        }
+                        _ => {
+                            RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model())
+                        }
+                    }
+                }
+                None => {
+                    bypass_reason = Some("invalid-gzip-request");
+                    if !state.cfg.quiet {
+                        eprintln!(
+                            "[pixeltoken] bypass {path}: failed to decompress gzip request body"
+                        );
+                    }
+                    RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model())
+                }
+            },
+            Some(enc) => {
+                bypass_reason = Some("compressed-request");
+                if !state.cfg.quiet {
+                    eprintln!(
+                        "[pixeltoken] bypass {path}: unsupported request content-encoding '{enc}'"
+                    );
+                }
+                RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model())
+            }
         }
     } else {
         RewriteOutcome::passthrough(raw_body.to_vec(), provider.default_model())
@@ -299,6 +358,9 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
     let mut upstream_req = state.client.request(reqwest_method, &upstream_url);
     for (name, value) in &parts.headers {
         if is_hop_by_hop_request_header(name.as_str()) {
+            continue;
+        }
+        if strip_content_encoding && name.as_str().eq_ignore_ascii_case("content-encoding") {
             continue;
         }
         if let (Ok(r_name), Ok(r_val)) = (
@@ -341,6 +403,12 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         }
     }
 
+    if let Some(reason) = bypass_reason {
+        if let Ok(val) = HeaderValue::from_str(reason) {
+            resp_headers.insert(HeaderName::from_static("x-pixeltoken-bypass"), val);
+        }
+    }
+
     if outcome.images_seen > 0 {
         insert_telemetry_headers(&mut resp_headers, &outcome);
     }
@@ -351,16 +419,17 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .copied()
         .filter(|m| !m.is_identity());
 
-    let content_type_is_json = resp_headers
+    let resp_ct = resp_headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
-        .unwrap_or(false);
+        .map(|ct| ct.to_ascii_lowercase())
+        .unwrap_or_default();
+    let content_type_is_json = resp_ct.contains("application/json");
+    let content_type_is_sse = resp_ct.contains("text/event-stream");
     let has_resp_encoding = resp_headers.contains_key("content-encoding");
 
     // Non-streaming JSON responses: automatically remap Anthropic `computer` tool_use and
     // OpenAI `computer_call` action coordinates back to original screen pixels.
-    // SSE streams remain zero-buffer and expose `x-pixeltoken-coord-map` for client-side mapping.
     if outcome.images_optimized > 0 && content_type_is_json && !has_resp_encoding {
         if let Some(cmap) = last_non_identity_map {
             match upstream_resp.bytes().await {
@@ -392,6 +461,31 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                     )
                         .into_response();
                 }
+            }
+        }
+    }
+
+    // Streaming SSE responses: emit normal text events immediately while buffering only
+    // computer-use tool-call JSON payloads so click coordinates are remapped inline.
+    if outcome.images_optimized > 0 && content_type_is_sse && !has_resp_encoding {
+        if let Some(cmap) = last_non_identity_map {
+            if state.cfg.remap_stream {
+                resp_headers.remove("content-length");
+                resp_headers.insert(
+                    HeaderName::from_static("x-pixeltoken-stream-remap"),
+                    HeaderValue::from_static("active"),
+                );
+                let byte_stream = upstream_resp.bytes_stream();
+                let remapped_stream = remap_sse_byte_stream(byte_stream, cmap);
+                let mut response = Response::new(Body::from_stream(remapped_stream));
+                *response.status_mut() = status;
+                *response.headers_mut() = resp_headers;
+                return response;
+            } else {
+                resp_headers.insert(
+                    HeaderName::from_static("x-pixeltoken-stream-remap"),
+                    HeaderValue::from_static("off"),
+                );
             }
         }
     }
@@ -437,11 +531,26 @@ fn insert_telemetry_headers(headers: &mut HeaderMap, outcome: &RewriteOutcome) {
             }
         }
     }
-    if outcome.coordinate_maps.len() > 1 && outcome.coordinate_maps.len() <= 16 {
-        if let Ok(json_str) = serde_json::to_string(&outcome.coordinate_maps) {
-            if json_str.len() <= 4096 {
-                if let Ok(val) = HeaderValue::from_str(&json_str) {
-                    headers.insert(HeaderName::from_static("x-pixeltoken-coord-maps"), val);
+    if outcome.coordinate_maps.len() > 1 {
+        let first = outcome.coordinate_maps[0];
+        let mixed = outcome.coordinate_maps.iter().any(|m| {
+            m.crop_x != first.crop_x
+                || m.crop_y != first.crop_y
+                || (m.scale_x - first.scale_x).abs() > 1e-6
+                || (m.scale_y - first.scale_y).abs() > 1e-6
+        });
+        if mixed {
+            headers.insert(
+                HeaderName::from_static("x-pixeltoken-coord-map-scope"),
+                HeaderValue::from_static("last-image"),
+            );
+        }
+        if outcome.coordinate_maps.len() <= 16 {
+            if let Ok(json_str) = serde_json::to_string(&outcome.coordinate_maps) {
+                if json_str.len() <= 4096 {
+                    if let Ok(val) = HeaderValue::from_str(&json_str) {
+                        headers.insert(HeaderName::from_static("x-pixeltoken-coord-maps"), val);
+                    }
                 }
             }
         }
@@ -470,11 +579,16 @@ fn log_request_telemetry(provider: Provider, path: &str, outcome: &RewriteOutcom
         .api_model_id
         .as_deref()
         .unwrap_or(outcome.model.as_str());
-    let cost_suffix = outcome
-        .model
-        .cost_usd(saved)
-        .map(|usd| format!(" · est -${:.4}", usd))
-        .unwrap_or_default();
+    let cost_suffix = match (
+        outcome.model.cost_usd(saved),
+        outcome.model.cache_read_cost_usd(saved),
+    ) {
+        (Some(uncached), Some(cached)) => {
+            format!(" · est -${uncached:.4} uncached / -${cached:.4} cached")
+        }
+        (Some(uncached), None) => format!(" · est -${uncached:.4} uncached"),
+        _ => String::new(),
+    };
 
     eprintln!(
         "[pixeltoken] {} {} ({model_label}) | {} img ({} opt) | {} -> {} tok (-{:.1}%{cost_suffix})",
@@ -573,6 +687,21 @@ pub fn rewrite_api_payload(body: &[u8], provider: Provider, cfg: &ProxyConfig) -
             ctx.warnings.push(format!(
                 "Estimated request input (~{total_est} tok) exceeds GPT-6.3 Astra 272K cliff (2x pricing: $16/1M)"
             ));
+        }
+    }
+
+    if ctx.coordinate_maps.len() > 1 {
+        let first = ctx.coordinate_maps[0];
+        let differs = ctx.coordinate_maps.iter().any(|m| {
+            m.crop_x != first.crop_x
+                || m.crop_y != first.crop_y
+                || (m.scale_x - first.scale_x).abs() > 1e-6
+                || (m.scale_y - first.scale_y).abs() > 1e-6
+        });
+        if differs {
+            ctx.warnings.push(
+                "Multiple images with different transforms: auto-remap uses last image; inspect x-pixeltoken-coord-maps for earlier images".to_string(),
+            );
         }
     }
 
@@ -920,4 +1049,359 @@ fn remap_xy_object(obj: &mut serde_json::Map<String, Value>, cmap: CoordinateMap
     obj.insert("x".to_string(), json!(ox.round().max(0.0) as u64));
     obj.insert("y".to_string(), json!(oy.round().max(0.0) as u64));
     1
+}
+
+/// Remaps `coordinate` and `start_coordinate` arrays inside a JSON object representing
+/// Anthropic/function-call computer-use tool arguments.
+fn remap_computer_input_value(input: &mut Value, cmap: CoordinateMap) -> usize {
+    let Some(obj) = input.as_object_mut() else {
+        return 0;
+    };
+    let mut remapped = 0usize;
+    for key in ["coordinate", "start_coordinate"] {
+        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            if arr.len() == 2 {
+                if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                    let (ox, oy) = cmap.to_original(x, y);
+                    arr[0] = json!(ox.round().max(0.0) as u64);
+                    arr[1] = json!(oy.round().max(0.0) as u64);
+                    remapped += 1;
+                }
+            }
+        }
+    }
+    remapped
+}
+
+/// Bounded gzip decompression helper (returns `None` on invalid data or decompression bomb).
+fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let decoder = GzDecoder::new(data);
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out).ok()?;
+    if out.len() > max_bytes {
+        return None;
+    }
+    Some(out)
+}
+
+/// Wraps an upstream SSE byte stream and incrementally remaps computer-use coordinates.
+///
+/// Normal text/status events are emitted immediately as each SSE frame finishes; only
+/// `tool_use` (`name: "computer"`) `input_json_delta` frames on Anthropic Messages SSE are
+/// buffered until `content_block_stop`. Always fails open on malformed JSON.
+pub fn remap_sse_byte_stream<S, E>(
+    input: S,
+    cmap: CoordinateMap,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    stream::unfold(
+        (Box::pin(input), SseCoordRemapper::new(cmap), false),
+        |(mut upstream, mut remapper, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                if let Some(out) = remapper.pop_ready() {
+                    return Some((Ok(out), (upstream, remapper, false)));
+                }
+                match upstream.next().await {
+                    Some(Ok(chunk)) => {
+                        remapper.push_chunk(&chunk);
+                    }
+                    Some(Err(err)) => {
+                        let flushed = remapper.finish();
+                        if !flushed.is_empty() {
+                            return Some((Ok(flushed), (upstream, remapper, true)));
+                        }
+                        return Some((
+                            Err(std::io::Error::other(err.to_string())),
+                            (upstream, remapper, true),
+                        ));
+                    }
+                    None => {
+                        let flushed = remapper.finish();
+                        if !flushed.is_empty() {
+                            return Some((Ok(flushed), (upstream, remapper, true)));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    )
+}
+
+struct PendingAnthropicBlock {
+    raw_deltas: Vec<Vec<u8>>,
+    partial_json: String,
+}
+
+/// Stateful, fail-open SSE event framer and computer-use coordinate remapper.
+struct SseCoordRemapper {
+    cmap: CoordinateMap,
+    buf: Vec<u8>,
+    ready: std::collections::VecDeque<Bytes>,
+    anthropic_blocks: HashMap<u64, PendingAnthropicBlock>,
+    openai_computer_fn_items: HashMap<String, bool>,
+}
+
+impl SseCoordRemapper {
+    fn new(cmap: CoordinateMap) -> Self {
+        Self {
+            cmap,
+            buf: Vec::new(),
+            ready: std::collections::VecDeque::new(),
+            anthropic_blocks: HashMap::new(),
+            openai_computer_fn_items: HashMap::new(),
+        }
+    }
+
+    fn pop_ready(&mut self) -> Option<Bytes> {
+        self.ready.pop_front()
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+        while let Some((end, sep_len)) = find_sse_separator(&self.buf) {
+            let frame_len = end + sep_len;
+            let frame: Vec<u8> = self.buf.drain(..frame_len).collect();
+            self.process_frame(frame);
+        }
+    }
+
+    fn finish(&mut self) -> Bytes {
+        let mut out = Vec::new();
+        for (_, pending) in self.anthropic_blocks.drain() {
+            for raw in pending.raw_deltas {
+                out.extend_from_slice(&raw);
+            }
+        }
+        if !self.buf.is_empty() {
+            out.extend_from_slice(&self.buf);
+            self.buf.clear();
+        }
+        Bytes::from(out)
+    }
+
+    fn process_frame(&mut self, frame: Vec<u8>) {
+        let Ok(text) = std::str::from_utf8(&frame) else {
+            self.ready.push_back(Bytes::from(frame));
+            return;
+        };
+        let sep = if text.ends_with("\r\n\r\n") {
+            "\r\n\r\n"
+        } else {
+            "\n\n"
+        };
+        let line_sep = if sep == "\r\n\r\n" { "\r\n" } else { "\n" };
+
+        let mut event_name: Option<&str> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+        let body = &text[..text.len().saturating_sub(sep.len())];
+        for line in body.split(line_sep) {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = Some(ev.trim());
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.strip_prefix(' ').unwrap_or(d));
+            }
+        }
+
+        if data_lines.is_empty() {
+            self.ready.push_back(Bytes::from(frame));
+            return;
+        }
+        let data_joined = data_lines.join("\n");
+        if data_joined.trim() == "[DONE]" {
+            self.ready.push_back(Bytes::from(frame));
+            return;
+        }
+
+        let Ok(mut val) = serde_json::from_str::<Value>(&data_joined) else {
+            self.ready.push_back(Bytes::from(frame));
+            return;
+        };
+
+        let typ = val
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event_name)
+            .unwrap_or("");
+
+        match typ {
+            // Anthropic Messages SSE lifecycle
+            "content_block_start" => {
+                let is_computer = val.get("content_block").is_some_and(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && b.get("name").and_then(Value::as_str) == Some("computer")
+                });
+                if is_computer {
+                    if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                        self.anthropic_blocks.insert(
+                            idx,
+                            PendingAnthropicBlock {
+                                raw_deltas: Vec::new(),
+                                partial_json: String::new(),
+                            },
+                        );
+                    }
+                }
+                self.ready.push_back(Bytes::from(frame));
+            }
+            "content_block_delta" => {
+                if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                    if let Some(pending) = self.anthropic_blocks.get_mut(&idx) {
+                        let is_json_delta = val
+                            .get("delta")
+                            .and_then(|d| d.get("type"))
+                            .and_then(Value::as_str)
+                            == Some("input_json_delta");
+                        if is_json_delta {
+                            if let Some(chunk_json) = val
+                                .get("delta")
+                                .and_then(|d| d.get("partial_json"))
+                                .and_then(Value::as_str)
+                            {
+                                pending.partial_json.push_str(chunk_json);
+                                pending.raw_deltas.push(frame);
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.ready.push_back(Bytes::from(frame));
+            }
+            "content_block_stop" => {
+                if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                    if let Some(pending) = self.anthropic_blocks.remove(&idx) {
+                        if let Ok(mut parsed_input) =
+                            serde_json::from_str::<Value>(&pending.partial_json)
+                        {
+                            let count = remap_computer_input_value(&mut parsed_input, self.cmap);
+                            if count > 0 {
+                                if let Ok(new_json_str) = serde_json::to_string(&parsed_input) {
+                                    let delta_evt = json!({
+                                        "type": "content_block_delta",
+                                        "index": idx,
+                                        "delta": {
+                                            "type": "input_json_delta",
+                                            "partial_json": new_json_str
+                                        }
+                                    });
+                                    let formatted = format!(
+                                        "event: content_block_delta{line_sep}data: {delta_evt}{sep}"
+                                    );
+                                    self.ready.push_back(Bytes::from(formatted));
+                                    self.ready.push_back(Bytes::from(frame));
+                                    return;
+                                }
+                            }
+                        }
+                        // Fail open: emit original buffered deltas untouched.
+                        for raw in pending.raw_deltas {
+                            self.ready.push_back(Bytes::from(raw));
+                        }
+                    }
+                }
+                self.ready.push_back(Bytes::from(frame));
+            }
+
+            // OpenAI Responses SSE lifecycle
+            "response.output_item.added" | "response.output_item.done" => {
+                if let Some(item) = val.get_mut("item").and_then(Value::as_object_mut) {
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    if item_type == "function_call"
+                        && item.get("name").and_then(Value::as_str) == Some("computer")
+                    {
+                        if let Some(id) = item.get("id").and_then(Value::as_str) {
+                            self.openai_computer_fn_items.insert(id.to_string(), true);
+                        }
+                    }
+                    if item_type == "computer_call" {
+                        let mut changed = 0usize;
+                        if let Some(action) = item.get_mut("action").and_then(Value::as_object_mut)
+                        {
+                            changed += remap_xy_object(action, self.cmap);
+                            if let Some(path) = action.get_mut("path").and_then(Value::as_array_mut)
+                            {
+                                for pt in path {
+                                    if let Some(pt_obj) = pt.as_object_mut() {
+                                        changed += remap_xy_object(pt_obj, self.cmap);
+                                    }
+                                }
+                            }
+                        }
+                        if changed > 0 {
+                            if let Ok(new_data) = serde_json::to_string(&val) {
+                                let formatted = match event_name {
+                                    Some(ev) => {
+                                        format!("event: {ev}{line_sep}data: {new_data}{sep}")
+                                    }
+                                    None => format!("data: {new_data}{sep}"),
+                                };
+                                self.ready.push_back(Bytes::from(formatted));
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.ready.push_back(Bytes::from(frame));
+            }
+            "response.function_call_arguments.done" => {
+                let is_computer_fn = val.get("name").and_then(Value::as_str) == Some("computer")
+                    || val
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.openai_computer_fn_items.contains_key(id));
+                if is_computer_fn {
+                    if let Some(args_str) = val.get("arguments").and_then(Value::as_str) {
+                        if let Ok(mut parsed_args) = serde_json::from_str::<Value>(args_str) {
+                            if remap_computer_input_value(&mut parsed_args, self.cmap) > 0 {
+                                if let Ok(new_args) = serde_json::to_string(&parsed_args) {
+                                    val["arguments"] = Value::String(new_args);
+                                    if let Ok(new_data) = serde_json::to_string(&val) {
+                                        let formatted = match event_name {
+                                            Some(ev) => format!(
+                                                "event: {ev}{line_sep}data: {new_data}{sep}"
+                                            ),
+                                            None => format!("data: {new_data}{sep}"),
+                                        };
+                                        self.ready.push_back(Bytes::from(formatted));
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.ready.push_back(Bytes::from(frame));
+            }
+
+            _ => {
+                self.ready.push_back(Bytes::from(frame));
+            }
+        }
+    }
+}
+
+fn find_sse_separator(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
 }

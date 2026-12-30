@@ -146,14 +146,45 @@ impl VisionModel {
         }
     }
 
-    /// Estimated input cost in USD for `tokens` on this model.
+    /// Reference cache-read input token price in USD per 1M tokens (checked December 2026).
+    /// Anthropic bills cache reads at ~0.1x standard input; OpenAI ~0.5x; Gemini ~0.25x.
+    pub const fn cache_read_usd_per_million(self) -> Option<f64> {
+        match self {
+            VisionModel::Claude => Some(0.40),       // 0.1x of $4.00
+            VisionModel::ClaudeLegacy => Some(0.30), // 0.1x of $3.00
+            VisionModel::Gpt63Astra => Some(4.00),   // 0.5x of $8.00
+            VisionModel::Openai => Some(1.25),       // 0.5x of $2.50
+            VisionModel::OpenaiPatch => None,
+            VisionModel::Gemini => Some(0.75), // 0.25x of $3.00
+            VisionModel::Gemini25 => Some(0.3125), // 0.25x of $1.25
+            VisionModel::Qwen => None,
+        }
+    }
+
+    /// Estimated uncached input cost in USD for `tokens` on this model.
     pub fn cost_usd(self, tokens: u64) -> Option<f64> {
         self.input_usd_per_million()
             .map(|rate| (tokens as f64) * rate / 1_000_000.0)
     }
 
+    /// Estimated cache-read input cost in USD for `tokens` on this model.
+    pub fn cache_read_cost_usd(self, tokens: u64) -> Option<f64> {
+        self.cache_read_usd_per_million()
+            .map(|rate| (tokens as f64) * rate / 1_000_000.0)
+    }
+
+    /// Estimated blended input cost in USD where `cache_ratio` (`0.0..=1.0`) of input tokens
+    /// are served from prompt cache and the remainder are billed as uncached input.
+    pub fn blended_cost_usd(self, tokens: u64, cache_ratio: f64) -> Option<f64> {
+        let ratio = cache_ratio.clamp(0.0, 1.0);
+        let uncached = self.cost_usd(tokens)?;
+        let cached = self.cache_read_cost_usd(tokens)?;
+        Some(uncached * (1.0 - ratio) + cached * ratio)
+    }
+
     /// Infers the matching vision tokenizer from a raw API `model` string
-    /// (e.g. `"claude-opus-5-6"`, `"gpt-6.3-astra"`, `"gpt-4o-2024-11-20"`, `"gemini-4-neon"`).
+    /// (e.g. `"claude-opus-5-6"`, `"claude-sonnet-5-6"`, `"gpt-5"`, `"gpt-5.1"`,
+    /// `"gpt-6.3-astra"`, `"gpt-4o-2024-11-20"`, `"gemini-4-neon"`).
     pub fn from_api_model_id(api_model: &str, fallback: VisionModel) -> Self {
         let m = api_model.trim().to_ascii_lowercase();
         if m.contains("claude") {
@@ -173,11 +204,23 @@ impl VisionModel {
         if m.contains("astra") || m.contains("gpt-6") {
             return VisionModel::Gpt63Astra;
         }
-        if m.contains("gpt-4.1-mini") || m.contains("gpt-4.1-nano") || m.contains("o4-mini") {
+        // Check 32px patch-based OpenAI models before broader family prefixes.
+        if m.contains("gpt-4.1-mini")
+            || m.contains("gpt-4.1-nano")
+            || m.contains("o4-mini")
+            || m.contains("gpt-5-mini")
+            || m.contains("gpt-5-nano")
+        {
             return VisionModel::OpenaiPatch;
         }
-        if m.contains("gpt-4") || m.contains("gpt-5") || m.starts_with("o1") || m.starts_with("o3")
-        {
+        // GPT-5.1 uses the 512-tile tokenizer; base GPT-5 uses 32px patches (aligned with FromStr).
+        if m.contains("gpt-5.1") || m.contains("gpt-5-1") {
+            return VisionModel::Openai;
+        }
+        if m.contains("gpt-5") {
+            return VisionModel::OpenaiPatch;
+        }
+        if m.contains("gpt-4") || m.starts_with("o1") || m.starts_with("o3") {
             return VisionModel::Openai;
         }
         if m.contains("gemini-2.5") || m.contains("gemini-2.0") {
@@ -205,7 +248,9 @@ impl FromStr for VisionModel {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "anthropic" | "claude-4.7" | "claude-5" | "opus-5.6" | "claude-opus-5.6"
-            | "claude-opus-5-6" => Ok(VisionModel::Claude),
+            | "claude-opus-5-6" | "sonnet-5.6" | "claude-sonnet-5.6" | "claude-sonnet-5-6" => {
+                Ok(VisionModel::Claude)
+            }
             "claude-legacy" | "claude-standard" | "claude-haiku" => Ok(VisionModel::ClaudeLegacy),
             "gpt-6.3-astra" | "gpt-6-astra" | "gpt-6.3" | "astra" | "openai-astra" => {
                 Ok(VisionModel::Gpt63Astra)
@@ -213,9 +258,8 @@ impl FromStr for VisionModel {
             "openai" | "gpt" | "gpt4o" | "gpt-4o" | "gpt-4.1" | "gpt-5.1" => {
                 Ok(VisionModel::Openai)
             }
-            "openai-patch" | "openai-mini" | "gpt-4.1-mini" | "gpt-5" | "o4-mini" => {
-                Ok(VisionModel::OpenaiPatch)
-            }
+            "openai-patch" | "openai-mini" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-5"
+            | "gpt-5-mini" | "gpt-5-nano" | "o4-mini" => Ok(VisionModel::OpenaiPatch),
             "gemini" | "gemini-4" | "gemini-4-neon" | "neon" | "gemini-3" | "google" => {
                 Ok(VisionModel::Gemini)
             }
@@ -704,5 +748,44 @@ mod tests {
         let est = estimate_tokens(VisionModel::Claude, w, h).unwrap();
         assert!(est.tokens <= 400);
         assert!(est.tokens >= 320);
+    }
+
+    #[test]
+    fn from_str_and_from_api_model_id_agree_on_2026_models() {
+        let cases = [
+            ("gpt-5", VisionModel::OpenaiPatch),
+            ("gpt-5.1", VisionModel::Openai),
+            ("gpt-6.3-astra", VisionModel::Gpt63Astra),
+            ("gpt-4.1-mini", VisionModel::OpenaiPatch),
+            ("claude-opus-5-6", VisionModel::Claude),
+            ("claude-sonnet-5-6", VisionModel::Claude),
+            ("claude-haiku", VisionModel::ClaudeLegacy),
+            ("gemini-4-neon", VisionModel::Gemini),
+            ("gemini-2.5", VisionModel::Gemini25),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                <VisionModel as FromStr>::from_str(name).unwrap(),
+                expected,
+                "FromStr mismatch for {name}"
+            );
+            assert_eq!(
+                VisionModel::from_api_model_id(name, VisionModel::Qwen),
+                expected,
+                "from_api_model_id mismatch for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_read_and_blended_cost_helpers() {
+        let uncached = VisionModel::Claude.cost_usd(1_000_000).unwrap();
+        let cached = VisionModel::Claude.cache_read_cost_usd(1_000_000).unwrap();
+        let blended = VisionModel::Claude
+            .blended_cost_usd(1_000_000, 0.8)
+            .unwrap();
+        assert!((uncached - 4.0).abs() < 1e-6);
+        assert!((cached - 0.4).abs() < 1e-6);
+        assert!((blended - (0.2 * 4.0 + 0.8 * 0.4)).abs() < 1e-6);
     }
 }

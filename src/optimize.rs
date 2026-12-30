@@ -467,4 +467,67 @@ mod tests {
         assert!((rx - 400.0).abs() < 1e-6);
         assert!((ry - 200.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn crop_and_resize_round_trips_across_aspect_ratios() {
+        use image::{DynamicImage, Rgba, RgbaImage};
+
+        // (width, height, border, model, budget)
+        let cases = [
+            (1920, 1080, 20, VisionModel::Claude, Some(1600)),
+            (3840, 2160, 40, VisionModel::Claude, Some(1600)),
+            (513, 513, 0, VisionModel::Openai, None),
+            (2560, 1080, 16, VisionModel::Gpt63Astra, Some(1600)),
+            (1080, 1920, 12, VisionModel::Claude, Some(1600)),
+        ];
+
+        for (w, h, border, model, budget) in cases {
+            let mut img = RgbaImage::from_pixel(w, h, Rgba([13, 17, 23, 255]));
+            // Fill interior with non-uniform content so border crop stops cleanly at `border`.
+            for y in border..(h - border) {
+                for x in border..(w - border) {
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgba([((x + 30) % 250) as u8, ((y + 60) % 250) as u8, 120, 255]),
+                    );
+                }
+            }
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+
+            let opts = OptimizeOptions {
+                model,
+                max_tokens: budget,
+                crop_borders: border > 0,
+                ..Default::default()
+            };
+            let res = optimize_bytes(&buf.into_inner(), "rt", &opts, None).unwrap();
+            let cmap = res.coordinate_map;
+
+            // Sample interior points; after integer quantization on the resized image,
+            // error in original space is bounded by <= 1 px in resized space (<= 0.5/scale + 0.5 in orig).
+            for frac in [0.2_f64, 0.5, 0.8] {
+                let ox = border as f64 + (w - 2 * border) as f64 * frac;
+                let oy = border as f64 + (h - 2 * border) as f64 * frac;
+                let (opt_x, opt_y) = cmap.from_original(ox, oy);
+                let (back_x, back_y) = cmap.to_original(opt_x, opt_y);
+                assert!(
+                    (back_x - ox).abs() < 1e-6 && (back_y - oy).abs() < 1e-6,
+                    "exact float round-trip failed for {w}x{h}: ({ox},{oy}) -> ({back_x},{back_y})"
+                );
+
+                let (qx, qy) = (opt_x.round(), opt_y.round());
+                let (qback_x, qback_y) = cmap.to_original(qx, qy);
+                let max_err_x = (0.5 / cmap.scale_x) + 0.5;
+                let max_err_y = (0.5 / cmap.scale_y) + 0.5;
+                assert!(
+                    (qback_x - ox).abs() <= max_err_x && (qback_y - oy).abs() <= max_err_y,
+                    "quantized round-trip exceeded bound for {w}x{h}"
+                );
+            }
+        }
+    }
 }

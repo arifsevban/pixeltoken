@@ -576,7 +576,11 @@ async fn proxy_exposes_coord_map_header_and_remaps_non_streaming_anthropic_click
         }]
     });
 
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let resp = client
         .post(format!("http://{proxy_addr}/v1/messages"))
         .header("x-api-key", "sk-test")
         .header("anthropic-version", "2023-06-01")
@@ -586,7 +590,11 @@ async fn proxy_exposes_coord_map_header_and_remaps_non_streaming_anthropic_click
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let status = resp.status();
+    if status != reqwest::StatusCode::OK {
+        let body = resp.text().await.unwrap_or_default();
+        panic!("expected 200 OK, got {status}: {body}");
+    }
     assert_eq!(
         resp.headers()
             .get("x-pixeltoken-coords-remapped")
@@ -611,5 +619,156 @@ async fn proxy_exposes_coord_map_header_and_remaps_non_streaming_anthropic_click
     assert!(
         (1900..=1940).contains(&x) && (1060..=1100).contains(&y),
         "expected click near (1920, 1080), got ({x}, {y})"
+    );
+}
+
+#[tokio::test]
+async fn streaming_sse_remaps_anthropic_and_openai_coordinates_and_fails_open() {
+    use futures_util::StreamExt;
+    use pixeltoken::proxy::remap_sse_byte_stream;
+
+    let cmap = CoordinateMap {
+        crop_x: 100,
+        crop_y: 50,
+        cropped_width: 1600,
+        cropped_height: 800,
+        scale_x: 0.5,
+        scale_y: 0.5,
+    };
+
+    // Anthropic SSE with split input_json_delta chunks + normal text delta + malformed computer block.
+    let anthropic_sse = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Clicking...\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"computer\",\"id\":\"t1\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"action\\\":\\\"left_click\\\",\\\"coordi\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"nate\\\":[400,200]}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"name\":\"computer\",\"id\":\"t2\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{not-valid-json\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+    );
+
+    // Feed in tiny chunks to verify cross-chunk framing works cleanly.
+    let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = anthropic_sse
+        .as_bytes()
+        .chunks(29)
+        .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+        .collect();
+    let out_stream = remap_sse_byte_stream(stream::iter(chunks), cmap);
+    let collected: Vec<u8> = out_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flat_map(|r| r.unwrap().to_vec())
+        .collect();
+    let out_text = String::from_utf8(collected).unwrap();
+
+    assert!(out_text.contains("Clicking..."));
+    assert!(
+        out_text.contains("[900,450]"),
+        "expected remapped coordinate [900,450], got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("{not-valid-json"),
+        "malformed tool_use JSON must fail open verbatim"
+    );
+
+    // OpenAI Responses SSE: computer_call output_item.done + function_call_arguments.done
+    let openai_sse = concat!(
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"action\":{\"type\":\"drag\",\"x\":400,\"y\":200,\"path\":[{\"x\":100,\"y\":50}]}}}\n\n",
+        "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"name\":\"computer\",\"arguments\":\"{\\\"coordinate\\\":[400,200]}\"}\n\n",
+    );
+    let oai_stream = remap_sse_byte_stream(
+        stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
+            openai_sse,
+        ))]),
+        cmap,
+    );
+    let oai_bytes: Vec<u8> = oai_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flat_map(|r| r.unwrap().to_vec())
+        .collect();
+    let oai_text = String::from_utf8(oai_bytes).unwrap();
+    assert!(oai_text.contains("\"x\":900"), "got:\n{oai_text}");
+    assert!(oai_text.contains("\"y\":450"), "got:\n{oai_text}");
+    assert!(oai_text.contains("\"x\":300"), "got:\n{oai_text}");
+    assert!(oai_text.contains("[900,450]"), "got:\n{oai_text}");
+}
+
+#[tokio::test]
+async fn proxy_decodes_gzip_request_and_marks_mixed_multi_image_scope() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let (upstream_addr, captured) = spawn_mock_upstream(false).await;
+    let proxy_addr = spawn_proxy(ProxyConfig {
+        budget: Some(1600),
+        crop_borders: false,
+        anthropic_upstream: format!("http://{upstream_addr}"),
+        openai_upstream: format!("http://{upstream_addr}"),
+        quiet: true,
+        ..Default::default()
+    })
+    .await;
+
+    let big_b64 = BASE64_STD.encode(make_noisy_png_bytes(1920, 1080));
+    let small_b64 = BASE64_STD.encode(make_noisy_png_bytes(200, 200));
+    let json_bytes = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-6",
+        "max_tokens": 128,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": big_b64 } },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": small_b64 } }
+            ]
+        }]
+    }))
+    .unwrap();
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&json_bytes).unwrap();
+    let gz_body = enc.finish().unwrap();
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/messages"))
+        .header("x-api-key", "sk-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(gz_body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-pixeltoken-coord-map-scope")
+            .and_then(|v| v.to_str().ok()),
+        Some("last-image")
+    );
+    assert!(resp.headers().get("x-pixeltoken-coord-maps").is_some());
+    assert!(resp
+        .headers()
+        .get("x-pixeltoken-warning")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|w| w.contains("last image")));
+
+    let req = captured.lock().unwrap().take().expect("upstream hit");
+    assert_eq!(req.path, "/v1/messages");
+    let up_json: Value = serde_json::from_slice(&req.body).expect("decompressed JSON forwarded");
+    assert_eq!(
+        up_json["messages"][0]["content"].as_array().unwrap().len(),
+        2
     );
 }
