@@ -774,3 +774,244 @@ async fn proxy_decodes_gzip_request_and_marks_mixed_multi_image_scope() {
         2
     );
 }
+
+#[tokio::test]
+async fn proxy_strips_accept_encoding_so_json_coordinates_still_remap() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let app_upstream = Router::new().fallback(any(|req: Request| async move {
+        let accepts_gzip = req
+            .headers()
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        let _ = req.into_body().collect().await;
+
+        let body = json!({
+            "id": "msg_click_enc",
+            "content": [{
+                "type": "tool_use",
+                "name": "computer",
+                "input": {
+                    "action": "left_click",
+                    "coordinate": [742, 417]
+                }
+            }]
+        })
+        .to_string();
+
+        if accepts_gzip {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(body.as_bytes()).unwrap();
+            let gz = enc.finish().unwrap();
+            let mut resp = Response::new(Body::from(gz));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            );
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-encoding"),
+                HeaderValue::from_static("gzip"),
+            );
+            resp
+        } else {
+            let mut resp = Response::new(Body::from(body));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_upstream).await.unwrap();
+    });
+
+    let proxy_addr = spawn_proxy(ProxyConfig {
+        budget: Some(1600),
+        crop_borders: false,
+        anthropic_upstream: format!("http://{upstream_addr}"),
+        openai_upstream: format!("http://{upstream_addr}"),
+        quiet: true,
+        ..Default::default()
+    })
+    .await;
+
+    let b64 = BASE64_STD.encode(make_noisy_png_bytes(3840, 2160));
+    let payload = json!({
+        "model": "claude-opus-5-6",
+        "max_tokens": 256,
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": b64
+                }
+            }]
+        }]
+    });
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/messages"))
+        .header("x-api-key", "sk-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("accept-encoding", "gzip, deflate")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        resp.headers().get("content-encoding").is_none(),
+        "proxy should not receive gzip-encoded response from upstream"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-pixeltoken-coords-remapped")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let body: Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+    let coord = body["content"][0]["input"]["coordinate"]
+        .as_array()
+        .unwrap();
+    let x = coord[0].as_i64().unwrap();
+    let y = coord[1].as_i64().unwrap();
+    assert!((x - 1920).abs() <= 20, "expected remapped x ~1920, got {x}");
+    assert!((y - 1080).abs() <= 20, "expected remapped y ~1080, got {y}");
+}
+
+#[tokio::test]
+async fn proxy_strips_accept_encoding_so_sse_coordinates_still_remap() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let app_upstream = Router::new().fallback(any(|req: Request| async move {
+        let accepts_gzip = req
+            .headers()
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        let _ = req.into_body().collect().await;
+
+        let sse_payload = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"computer\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"action\\\":\\\"left_click\\\",\\\"coordinate\\\":[742,417]}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+
+        if accepts_gzip {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(sse_payload.as_bytes()).unwrap();
+            let gz = enc.finish().unwrap();
+            let mut resp = Response::new(Body::from(gz));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/event-stream"),
+            );
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-encoding"),
+                HeaderValue::from_static("gzip"),
+            );
+            resp
+        } else {
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> =
+                vec![Ok(bytes::Bytes::from_static(sse_payload.as_bytes()))];
+            let mut resp = Response::new(Body::from_stream(stream::iter(chunks)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/event-stream"),
+            );
+            resp
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_upstream).await.unwrap();
+    });
+
+    let proxy_addr = spawn_proxy(ProxyConfig {
+        budget: Some(1600),
+        crop_borders: false,
+        anthropic_upstream: format!("http://{upstream_addr}"),
+        openai_upstream: format!("http://{upstream_addr}"),
+        quiet: true,
+        ..Default::default()
+    })
+    .await;
+
+    let b64 = BASE64_STD.encode(make_noisy_png_bytes(3840, 2160));
+    let payload = json!({
+        "model": "claude-opus-5-6",
+        "max_tokens": 256,
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": b64
+                }
+            }]
+        }]
+    });
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("http://{proxy_addr}/v1/messages"))
+        .header("x-api-key", "sk-test")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("accept-encoding", "gzip")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        resp.headers().get("content-encoding").is_none(),
+        "proxy should not receive gzip-encoded SSE from upstream"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-pixeltoken-stream-remap")
+            .and_then(|v| v.to_str().ok()),
+        Some("active")
+    );
+    let text = resp.text().await.unwrap();
+    assert!(
+        !text.contains("[742,417]"),
+        "expected unremapped coordinate to be replaced, got:\n{text}"
+    );
+    assert!(
+        text.contains("1920") || text.contains("1919") || text.contains("1921"),
+        "expected remapped x near 1920 in SSE output, got:\n{text}"
+    );
+}

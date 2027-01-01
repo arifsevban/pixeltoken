@@ -360,6 +360,11 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         if is_hop_by_hop_request_header(name.as_str()) {
             continue;
         }
+        // Do not forward Accept-Encoding: reqwest is built without response decompression,
+        // so a compressed upstream response would silently bypass JSON/SSE coordinate remapping.
+        if name.as_str().eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
         if strip_content_encoding && name.as_str().eq_ignore_ascii_case("content-encoding") {
             continue;
         }
